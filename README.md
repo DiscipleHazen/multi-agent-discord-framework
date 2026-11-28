@@ -1,118 +1,95 @@
-# Multi-Agent Discord AI Ecosystem
+# Multi-Agent Discord AI Framework
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)
-![Discord.py](https://img.shields.io/badge/Discord.py-Asynchronous-5865F2?style=for-the-badge&logo=discord&logoColor=white)
+![Discord.py](https://img.shields.io/badge/Discord.py-Async-5865F2?style=for-the-badge&logo=discord&logoColor=white)
 ![OpenCV](https://img.shields.io/badge/OpenCV-Video_Vision-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)
 ![Pillow](https://img.shields.io/badge/Pillow-Meme_Engine-3776AB?style=for-the-badge)
 ![DeepInfra](https://img.shields.io/badge/DeepInfra-Multimodal_AI-000000?style=for-the-badge)
 ![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
 
-A distributed multi-agent Discord AI framework and SRE process control plane written in Python. Engineered to run 4 to 50+ autonomous, distinct AI personas concurrently within the same Discord channels, this system features an OS-level process supervisor and real-time Server-Sent Events (SSE) Web-UI dashboard, a two-phase Conscious/Subconscious cognitive architecture, Okapi BM25 + Ebbinghaus exponential decay RAG, Heider structural balance social graph dynamics, two-wave multi-agent turn coordination, 64-bit perceptual dHash computer vision with Shannon-entropy/action-flux 2x2 video storyboards, Laplacian edge-energy meme typography, and bidirectional voice (OpenAI Whisper STT + MiMo-V2.5-TTS Director Mode).
-(This was made with a lot of help from Gemini Argon)
+A modular Python framework for running multiple autonomous AI personalities concurrently inside the same Discord channels.
+
+Running several AI bots in one server typically leads to practical systems problems: processes overwrite shared save files, bots talk over one another, every bot pays to analyze the same uploaded image, and characters get stuck repeating jokes. This project addresses those challenges with a multi-process coordination layer, a non-blocking background memory engine, multimodal media pipelines, a zero-dependency web control panel, and a headless unit test suite. (This was created with much help from Gemini Argon)
 
 ---
 
-## Key Engineering Highlights
+## Key Features
 
-* **SRE Process Orchestrator & Real-Time Web-UI Control Plane (`orchestrator.py`, `web_dashboard.html`):**
-  * **Zero-Dependency `asyncio` HTTP/SSE Server & Port Auto-Scanner:** Serves a single-file dark-mode cognitive control plane on `127.0.0.1:8765` (automatically probing ports `8765..8799` in $<1\text{ ms}$ to avoid collisions with standard web-dev ports `3000`, `5173`, `8000`, `8080`). Streams live IPC logs, telemetry, and subconscious JSON payloads over `text/event-stream`.
-  * **Leaky Token-Bucket Restart Guard & Orphaned Process Reaper:** Models child process stability via $B_t = \min(B_{\max}, B_{t-1} + r \cdot \Delta t) - 1$ with full-jitter exponential backoff ($t_{\text{sleep}} = \min(300, 2^k + U(0, 1.5))$), tripping a `QUARANTINED` circuit breaker after 4 crashes in $90\text{ s}$. Automatically sweeps and terminates detached orphan processes and stale `.lock`/`.tmp` files on startup and stop.
-  * **AST-Validated Zero-Downtime Rolling Hot-Reload:** Monitors `.py` file `st_mtime_ns` timestamps across `python_modules/` and `bots/`. On file save, validates syntax via `ast.parse()` and `py_compile` before executing a staggered $2.0\text{ s}$ rolling restart across active agents—aborting the reload if syntax errors are detected so running bots never crash.
-  * **Native OS RAM/CPU Profiler, FinOps Ledger & Web-UI Bot Studio:** Polls child PID Working Set RAM (MB) and CPU % every $3\text{ s}$ using native Win32 `ctypes` (`GetProcessMemoryInfo` / `GetProcessTimes`) and POSIX `/proc` APIs with zero `psutil` dependency. Includes an in-browser **Bot Studio** (create new bots, edit constants/prompts with AST validation, and manage `.env` keys), a **Fruchterman-Reingold Force-Directed Social Graph Canvas**, and a 1-click **Public HTTPS Tunnel Manager** (`cloudflared` / `ssh`) gated by constant-time `WEBUI_ADMIN_TOKEN` authentication.
+### 1. Web Control Plane & Process Supervisor (`orchestrator.py`, `web_dashboard.html`)
+* **Zero-Framework Web Dashboard:** Built using pure Python `asyncio` (HTTP + Server-Sent Events) and vanilla HTML/CSS/JavaScript—requiring no Flask, FastAPI, or frontend build step.
+* **Process Supervision & Crash Quarantine:** Automatically discovers bot scripts, reads per-process RAM and CPU usage directly from the OS (without external dependencies like `psutil`), supports syntax-validated hot-reloading, and automatically quarantines bots stuck in a rapid crash loop so they do not spam the Discord gateway.
+* **Live Cost & Health Telemetry:** Tracks API token consumption, estimates real-time DeepInfra spend per model, monitors response latency and failure rates, and streams live logs to the browser.
+* **Browser-Based Administration:** Create new bot personas, edit scripts with Python syntax verification before saving, manage `.env` secrets, inspect or pin saved memories, tune per-bot/per-channel settings, visualize relationships on an interactive canvas, and optionally start a token-authenticated HTTPS tunnel for remote admin access.
 
-* **Cross-Process Concurrency, Dead-PID Lock Recovery & EWMA Circuit Breakers (`core_system.py`, `main_bot.py`):**
-  * **OS-Agnostic Atomic File Locking:** Built a cross-process synchronization engine (`FileLock`) using atomic `O_CREAT | O_EXCL` lockfiles, monotonic timeout tracking, and atomic `.tmp` file replacement (`os.replace`). Inspects lockfile `<pid>|<timestamp>` headers against the OS process table (`OpenProcess`/`GetExitCodeProcess` on Windows; `os.kill(pid, 0)` on POSIX) to evict locks held by terminated processes in $0\text{ ms}$.
-  * **Zero-Copy Serialization & Nanosecond RAM Cache:** Enables independent bot processes to read and mutate shared JSON state (`chat_memory.json`, `shared_image_cache.json`, `general_knowledge.json`) concurrently without race conditions. Backed by a thread-safe (`threading.RLock`) `(st_mtime_ns, st_size)` RAM cache (`0.001ms` reads) with non-blocking `asyncio.to_thread` I/O wrappers.
-  * **Velocity-Aware Adaptive Coalescing & Situational Sampling:** Dynamically adjusts message coalescing windows (`0.12s` fast-path for complete punctuated sentences $\ge 5$ words, saving $\sim 730\text{ ms}$ of typing latency, vs. `1.25s` for short unpunctuated fragments) and modulates `(temperature, top_p)` per turn (`(0.45, 0.85)` for Technical/Code/Math precision vs. `(0.85, 0.92)` for creative banter).
-  * **EWMA Latency Tracker & Adaptive Circuit Breaker:** Tracks Exponentially Weighted Moving Average latency ($L_t = 0.3 \cdot t_{\text{obs}} + 0.7 \cdot L_{t-1}$) and error rates per `(endpoint, model)` pair, sorting fallback models by lowest effective latency $L_t / (1 - P_{\text{err}})$ when a primary endpoint trips its circuit breaker.
+### 2. Multi-Process Concurrency & API Reliability (`core_system.py`, `main_bot.py`)
+* **Cross-Process Safe Storage:** Each bot runs in its own OS process. A custom file lock prevents race conditions when bots update shared JSON state. If a process terminates unexpectedly while holding a lock, other processes check the OS process table and clear the stale lock immediately. Writes use temporary files with atomic swaps (`os.replace`) and an in-memory cache to skip redundant disk I/O.
+* **Adaptive Message Batching:** Rapid multi-line messages from the same user are briefly buffered and combined into a single turn, while complete punctuated messages take a fast path to minimize perceived typing delay.
+* **Smart Model Routing & Automatic Failover:** Uses pooled HTTP connections with retry backoff. Lightweight background tasks (emoji reactions, follow-up checks, and background memory analysis) route to faster, lower-cost models (`Qwen3-30B-A3B`), while main chat and vision requests automatically fail over across backup models whenever a primary endpoint repeatedly times out or returns gateway errors.
 
-* **Two-Wave Multi-Agent Coordination, Hawkes Process Engagement & Discovery (`bot_discovery.py`):**
-  * **Two-Wave Co-Star Micro-Batching & Crowd Cap (10–50 Bot Scale):** Caps collective greetings (`"hey bots"`) at 3 responders max. When multiple agents are addressed (`"hey guild assistant and cat bot"`), Wave 1 (`slot 0`) generates immediately ($0\text{ ms}$ wait) while Wave 2 Co-Stars (`slot >= 1`) wait in parallel on Wave 1 ($\le 2.2\text{ s}$ max), reload shared history to read Wave 1's remark, and generate simultaneously—preventing $N \times 2.5\text{ s}$ serial latency stacking.
-  * **Self-Exciting Hawkes Process & Progressive Pity Timer:** Models human message arrival intensity via $\lambda(t) = \sum \alpha e^{-\beta (t - t_k)}$ ($\alpha = 0.18, \beta = 0.035\text{ s}^{-1}$) to boost spontaneous engagement during rapid multi-user banter, paired with a $+1.5\%/\text{msg}$ progressive pity timer since the agent last spoke.
-  * **Possessive-Safe Longest-Match Disambiguation & 4-Stage Follow-Up Resolver:** Disambiguates multi-agent addressing using possessive-safe boundaries (`_term_boundary_pattern`) and longest-match-first token subsumption. Combines $O(1)$ tombstone/turn-cap checks (Stage 0), deterministic addressing/dismissal filters (Stage 1), stem-aware lexical/visual overlap (Stage 2), and a fast `Qwen3-30B-A3B` classifier (Stage 3).
+### 3. Multi-Agent Discovery & Turn Coordination (`bot_discovery.py`, `main_bot.py`)
+* **Shared Bot Registry:** Active bots register their display names, aliases, and trigger keywords in a shared cache so every agent knows which other bots are present.
+* **Target Disambiguation:** Parses mentions, replies, and phrasing to tag who a user is actually talking to, preventing bots from hijacking commands directed at another bot.
+* **Two-Wave Turn Coordination & Crowd Cap:** When users address multiple bots at once (e.g., `"hey bots"`), bots cap simultaneous responders at 3 and split into two waves—a lead responder posts first, and co-star bots briefly wait so they can react naturally to the first reply without piling up serial lag.
+* **Natural Follow-Ups & Floor Yielding:** Supports brief multi-turn follow-up exchanges without requiring an `@mention` on every line, yields the floor when another bot is already in an active 1-on-1 conversation, and scales spontaneous chime-ins dynamically based on chat activity and user rapport.
 
-* **Two-Phase Subconscious Cognitive Engine, Okapi BM25 + Ebbinghaus RAG & Social Graph (`subconscious_engine.py`, `memory_and_context.py`):**
-  * **Two-Phase Brain Split & Hidden `[THOUGHT:]` Subtext:** Phase A (Conscious Reflex) strips hidden `[THOUGHT: ...]` inner-monologue reasoning, injects $0\text{ ms}$ AST math/unit/Python syntax grounding tools, and dispatches the Discord reply immediately. Phase B (Subconscious Reflection) runs asynchronously post-send (`asyncio.create_task`) on `Qwen/Qwen3-30B-A3B` under a single-leader per-message lock (`_subconscious_leader_msg`) to extract user facts, server lore, rapport shifts, room state, 5-turn TTL room props, and episodic session chapters in a single batched JSON call.
-  * **1–100 Salience Spectrum, Okapi BM25 & Ebbinghaus Forgetting Curve:** Tags memories with `[S:XX|CAT|YYYY-MM-DD|R:N]` across `CORE`/`BOUNDARY` ($S \ge 90$, $\tau = \infty$, immune to eviction), `PROJECT`/`PREF`/`REL` ($\tau = 120\text{d}$), `HABIT`/`LORE` ($\tau = 35\text{d}$), and `SITUATIONAL` ($\tau = 7\text{d}$). Computes retention via:
-    $$R(t) = S \cdot \exp\left(-\frac{\Delta t_{\text{days}}}{\tau_{\text{cat}} \cdot (1 + 0.4 \cdot C_{\text{recall}})}\right)$$
-    and retrieves topically relevant memories in $<1\text{ ms}$ using Okapi BM25 ($k_1 = 1.5, b = 0.75$) + semantic tag expansion.
-  * **Heider's Structural Balance Theory & Schmitt-Trigger Hysteresis:** Models server relationships as a signed directed graph $G = (V, E, w)$ where $w_{ij} \in [-100, +100]$. Evaluates triadic rapport shifts via $\Delta w_{i \to A} = \text{round}(8.0 \cdot \tanh(w_{i \to B} / 45.0) \cdot \text{Valence}(A \to B))$, applies $1/\sqrt{k}$ session diminishing marginal returns, and stabilizes Disposition Tier transitions with a $\pm 3$-point Schmitt-Trigger hysteresis band.
-  * **Kolmogorov Complexity (`zlib` NCD) Anti-Loop & Token-Budgeted Context Slicer:** Computes Normalized Compression Distance $\text{NCD}(x, y) = \frac{C(x \cdot y) - \min(C(x), C(y))}{\max(C(x), C(y))}$ across recent bot replies in $0.04\text{ ms}$ (injecting a structural pivot directive if $\text{NCD} < 0.42$) and enforces a $\sim 3,500$-token dynamic context budget.
+### 4. Background Memory, Privacy Firewall & Dynamic Relationships (`subconscious_engine.py`, `memory_and_context.py`)
+* **Non-Blocking Background Analysis:** After a bot sends its Discord reply, a single background worker analyzes the exchange with zero added typing latency—updating the room's active topic, tracking temporary scene props, extracting long-term facts, and archiving periodic storyline summaries ("chapters").
+* **3-Tier Memory with Pinning & Aging:** Separates knowledge into **User Dossiers**, **Server Lore**, and **General Knowledge**. High-priority details (core identity facts and user boundaries) stay pinned permanently, while minor situational details gradually fade in priority unless referenced again. Relevant memories are filtered using keyword specificity so common words never trigger unrelated facts.
+* **Built-In Privacy Firewall:** Every candidate memory passes through a deterministic filter before saving—automatically stripping last names from full names (retaining first names only) and blocking sensitive data such as street addresses, emails, phone numbers, SSNs, IP addresses, payment card numbers, passwords, and API keys.
+* **Dynamic Relationships:** Maintains evolving affinity scores (`-100` to `+100`) for both human members and fellow bots. Relationships thaw naturally after apologies, dampen rapid compliment spam within a single session, and factor in group dynamics (such as defending a friend).
+* **Anti-Repetition & Context Budgeting:** Strips leaked metadata, blocks verbatim user echoing, flags repeated sentence openings, overused emotes, stale jokes, and repetitive phrasing patterns, and compacts older middle history to stay within a token budget.
 
-* **Perceptual dHash Vision, Action-Flux/Entropy Storyboards, Saliency Memes & Bidirectional Voice (`media_engine.py`, `ai_services.py`):**
-  * **64-Bit Perceptual dHash Vision Cache:** Computes a $9 \times 8$ horizontal gradient bitmask (`compute_dhash_64`) and checks bitwise XOR Hamming distance $\le 5$ so reposted or re-compressed memes, stickers, and GIFs resolve from cache in $0.1\text{ ms}$ with zero Vision API calls.
-  * **Temporal Action-Flux ($L_1$) & Shannon Entropy 2x2 Storyboarding:** Samples candidate frames across videos (`.mp4`, `.webm`, `.mov`) and animated GIFs/WebPs under a bounded semaphore (`BoundedSemaphore(2)`), scoring Shannon entropy $H = -\sum p_k \log_2 p_k$, Laplacian sharpness, and temporal motion flux $\|I_t - I_{t-1}\|_1$ to stamp peak action keyframes (`1`–`4`) onto a 2x2 storyboard.
-  * **Image-to-Image Style Remixing & Laplacian Edge-Energy Saliency Memes:** Supports natural image remixing (`"remix this in cyberpunk style"`) by blending Vision descriptions into FLUX prompts, attaches interactive `[🎨 View Prompt]` and `[🔄 Redraw]` buttons, and measures 2D discrete Laplacian edge energy in top vs. bottom bands so single-caption memes never obscure high-detail subject faces.
-  * **Bidirectional Voice (Whisper STT + MiMo-V2.5-TTS):** Transcribes human Discord voice notes (`.ogg`, `.mp3`, `.wav`, `.m4a`) via `openai/whisper-large-v3-turbo` and synthesizes expressive replies with `MiMo-V2.5-tts-voicedesign`.
-
-* **Interactive Discord UI Hub (`/hub`), Fuzzy Typo Forgiveness & Zero-PII Security Firewall (`commands_and_embeds.py`):**
-  * **Single Clutter-Free `/hub` Slash Command & Damerau-Levenshtein ($\le 2$) Typo Correction:** Registers an instant guild-synced `/hub` slash command (and auto-heals text command typos like `!whoam` $\rightarrow$ `!whoami`) that opens an interactive `discord.ui.View` card with `[🗂️ Dossier]`, `[🌐 Social Graph]`, `[📖 Chapters]`, `[✏️ Manage My Facts]`, and `[⚙️ Admin Panel]` tabs.
-  * **Strict Caller Ownership Isolation & $0\text{ ms}$ Zero-PII Firewall:** Binds personal fact management strictly to `interaction.user.display_name` (preventing users from editing another member's profile) and scrubs all candidate facts through `sanitize_or_reject_sensitive_pii`—allowing first names while redacting surnames from full-name strings and blocking street addresses, emails, phone numbers, SSNs, credit cards, and API keys.
+### 5. Multimodal Vision, Memes, Bidirectional Voice & Local Tools (`media_engine.py`, `ai_services.py`, `text_and_parsers.py`)
+* **Video & GIF Storyboarding:** Uses OpenCV and Pillow (bounded by a concurrency semaphore to cap CPU/RAM spikes) to extract 4 sharp, distinct chronological keyframes from videos, animated GIFs, WebPs, and stickers, stitching them into a numbered 2x2 grid for single-call vision analysis.
+* **Cross-Process Vision Deduplication:** Combines exact file hashing and lightweight visual fingerprinting so uploaded or reposted images are analyzed once and reused across all running bots. Webpage embeds and YouTube links extract title/description metadata directly without spending vision API calls.
+* **Custom Images, Style Remixing & Meme Captions:** Supports custom image generation (`FLUX`), image-to-image style remixing, and classic Impact-style meme captions with automatic sizing, contrast-aware text outlines over bright backgrounds, and smart placement that avoids covering busy visual areas. Generated visuals include interactive Discord buttons to inspect prompts or redraw variations.
+* **Bidirectional Voice & Local Utilities:** Transcribes incoming Discord voice notes using Whisper (`whisper-large-v3-turbo`), generates expressive neural voice clips (`MiMo-V2.5-tts`), and runs instant local tools for arithmetic, unit conversions, and Python code-block syntax validation before calling an LLM.
 
 ---
 
 ## System Architecture
 
 ```text
-+===================================================================================+
-|         SUPERVISOR & REAL-TIME WEB-UI CONTROL PLANE (orchestrator.py)             |
-|  • Auto-Port http://127.0.0.1:8765+  | Built-In HTTPS Tunnel (cloudflared / ssh)  |
-|  • Leaky-Bucket Restart Guard        | AST Rolling Hot-Reload | Ghost PID Reaper  |
-|  • Live SSE Dashboard (web_dashboard.html):                                       |
-|     ├─ Force-Directed Social Graph   | Subconscious [THOUGHT:] X-Ray Stream       |
-|     └─ Ebbinghaus Salience CRUD      | Bot Studio Editor, .env & FinOps Matrix    |
-+=========================================+=========================================+
-                                          | (Spawns, Monitors & Streams IPC)
-                                          v
 +-----------------------------------------------------------------------------------+
 |                                  DISCORD SERVER                                   |
-|   /hub Slash Command, @Mentions, Replies, Voice Notes, Videos, Images & Reactions |
+|   Messages, @Mentions, /hub Slash UI, Reactions, Images, Videos, & Voice Notes    |
 +-----------------------------------------+-----------------------------------------+
                                           |
-                   +----------------------+----------------------+
-                   |                      |                      |
-                   v                      v                      v
-        +--------------------+ +--------------------+ +--------------------+
-        |  guild_assistant   | |      cat_bot       | |  custom_agent_01   |
-        |   (Process #1)     | |   (Process #2)     | |    (Process #3)    |
-        +---------+----------+ +----------+---------+ +----------+---------+
-                  |                       |                      |
-                  +-----------------------+----------------------+
-                                          |
-                                          v
+                 +------------------------+------------------------+
+                 |                        |                        |
+                 v                        v                        v
+       +------------------+     +------------------+     +------------------+
+       | guild_assistant  |     |  custom_agent_1  |     |  custom_agent_2  |
+       |   (Process #1)   |     |   (Process #2)   |     |   (Process #3)   |
+       +--------+---------+     +--------+---------+     +--------+---------+
+                |                        |                        |
+                +------------------------+------------------------+
+                                         |
+          +------------------------------+------------------------------+
+          |                                                             |
+          v                                                             v
++---------------------------------------------------+   +-------------------------------+
+|       MODULAR PYTHON ENGINE (python_modules/)     |   |    ORCHESTRATOR & WEB UI      |
+|                                                   |   |  (orchestrator.py + HTML/JS)  |
+| - main_bot.py            Discord lifecycle & flow |   | - Start/stop/crash quarantine |
+| - subconscious_engine.py Async memory & room info |<->| - Live RAM/CPU & cost metrics |
+| - memory_and_context.py  Retrieval, rapport, PII  |   | - Social graph & memory CRUD  |
+| - commands_and_embeds.py /hub UI, modals, admin   |   | - Bot studio & .env manager   |
+| - bot_discovery.py       Two-wave coordination    |   +-------------------------------+
+| - media_engine.py        OpenCV grids & memes     |
+| - ai_services.py         Vision, FLUX, TTS, STT   |
+| - text_and_parsers.py    Cleanup & AST tools      |
+| - core_system.py         FileLock, cache, retries |
++-------------------------+-------------------------+
+                          |
+                          v
 +-----------------------------------------------------------------------------------+
-|                     MODULAR PYTHON ENGINE (bot_info/python_modules)               |
+|                SHARED & PER-BOT JSON STORAGE (Protected by FileLock)              |
 |                                                                                   |
-|  +-----------------------+  +-----------------------+  +-----------------------+  |
-|  |      main_bot.py      |  |   bot_discovery.py    |  | subconscious_engine.py|  |
-|  | Adaptive coalescing,  |  | Two-Wave coordinator, |  | Async 30B JSON turn   |  |
-|  | situational sampling, |  | Hawkes process chime, |  | harvester, BM25 +     |  |
-|  | & Whisper/FLUX/TTS    |  | & 4-stage follow-ups  |  | Ebbinghaus & Zero-PII |  |
-|  +-----------------------+  +-----------------------+  +-----------------------+  |
-|                                                                                   |
-|  +-----------------------+  +-----------------------+  +-----------------------+  |
-|  | memory_and_context.py |  |    media_engine.py    |  |    ai_services.py     |  |
-|  | Heider balance graph, |  | 64-bit dHash, Entropy |  | Perceptual dHash hit, |  |
-|  | Schmitt hysteresis,   |  | & Action-Flux 2x2     |  | image remixing, FLUX, |  |
-|  | & zlib NCD anti-loop  |  | video & saliency meme |  | Whisper STT & MiMo TTS|  |
-|  +-----------------------+  +-----------------------+  +-----------------------+  |
-|                                                                                   |
-|  +-----------------------+  +-----------------------+  +-----------------------+  |
-|  |commands_and_embeds.py |  |  text_and_parsers.py  |  |    core_system.py     |  |
-|  | /hub slash card, UI   |  | [THOUGHT:] stripper,  |  | Dead-PID FileLock,    |  |
-|  | modals, typo fixer &  |  | Drift Guard & 0ms AST |  | EWMA latency failover,|  |
-|  | caller-isolated CRUD  |  | math/unit/code tools  |  | RAM cache & HTTP pool |  |
-|  +-----------------------+  +-----------------------+  +-----------------------+  |
-+-----------------------------------------+-----------------------------------------+
-                                          |
-                                          v
-+-----------------------------------------------------------------------------------+
-|                  ATOMIC SHARED & PER-BOT PERSISTENCE (JSON + FileLock)            |
-|                                                                                   |
-|  [Shared Across All Agents]                 [Isolated Per-Agent Persona]          |
-|  - chat_memory.json (In-Place Reactions)    - <agent>_long_term_memory.json       |
-|  - shared_image_cache.json (dHash & State)  - <agent>_user_profiles.json          |
-|  - general_knowledge.json (Universal Facts) - <agent>_channel_configs.json        |
+|  [Shared Across All Bots]                   [Isolated Per Persona]                |
+|  - chat_memory.json (Channel History)       - <bot>_long_term_memory.json         |
+|  - shared_image_cache.json (Vision & State) - <bot>_user_profiles.json            |
+|  - general_knowledge.json (General Facts)   - <bot>_channel_configs.json          |
 +-----------------------------------------------------------------------------------+
 ```
 
@@ -123,32 +100,31 @@ A distributed multi-agent Discord AI framework and SRE process control plane wri
 ```text
 multi-agent-discord-framework/
 ├── bots/
-│   ├── guild_assistant.py                 # Reference steward & quartermaster AI agent
-│   ├── cat_bot.py                         # Reference non-verbal / expressive companion AI agent
-│   ├── custom_agent_alpha.py              # Additional autonomous persona script
+│   ├── guild_assistant.py                 # Reference AI persona script
+│   ├── custom_agent_alpha.py              # Additional autonomous persona
 │   └── bot_info/
-│       ├── .env                           # API keys, Discord tokens & WEBUI_ADMIN_TOKEN (gitignored)
-│       ├── bot_logs/                      # Per-agent real-time execution logs
-│       ├── config_files/                  # Per-channel runtime settings JSONs
-│       ├── long_term_memory/              # Per-agent lore, user dossiers & shared general facts
-│       ├── short_term_memory/             # Shared channel history, dHash vision cache & room state
+│       ├── .env                           # API keys & Discord tokens (gitignored)
+│       ├── bot_logs/                      # Per-bot process logs
+│       ├── config_files/                  # Per-bot, per-channel settings JSONs
+│       ├── long_term_memory/              # User dossiers, server lore & general facts
+│       ├── short_term_memory/             # Shared chat history, vision & room state
 │       └── python_modules/
-│           ├── orchestrator.py            # OS process supervisor, FinOps profiler & HTTP/SSE server
-│           ├── web_dashboard.html         # High-contrast OLED real-time cognitive control plane UI
-│           ├── main_bot.py                # Core Discord client lifecycle, /hub sync & turn pipeline
-│           ├── subconscious_engine.py     # Post-send 30B JSON analyzer, BM25/Ebbinghaus & Zero-PII
-│           ├── memory_and_context.py      # Heider social graph, NCD anti-loop & context assembly
-│           ├── commands_and_embeds.py     # /hub slash card, interactive UI views/modals & commands
-│           ├── ai_services.py             # Perceptual dHash cache, image remix, FLUX, Whisper & TTS
-│           ├── bot_discovery.py           # Two-Wave coordinator, Hawkes process & follow-up resolver
-│           ├── media_engine.py            # OpenCV/PIL entropy storyboards, saliency memes & dHash
-│           ├── text_and_parsers.py        # [THOUGHT:] & TTS parser, Drift Guard & 0ms AST tools
-│           ├── core_system.py             # Dead-PID FileLock, EWMA latency tracker & RAM cache
-│           ├── config.py                  # Pre-compiled regexes, salience constants & fallbacks
-│           └── test_framework.py          # Offline unit & integration test suite (12/12 tests)
-├── manage_bots.bat                        # 1-Click Windows Orchestrator & Web-UI Launcher
-├── manage_bots.sh                         # 1-Click POSIX/Linux/macOS Orchestrator & Web-UI Launcher
-├── universal_copy_paste_bot_template.py   # Drop-in template for spinning up new AI personas
+│           ├── orchestrator.py            # Process supervisor & HTTP/SSE control plane
+│           ├── web_dashboard.html         # Single-file web admin dashboard
+│           ├── main_bot.py                # Discord client lifecycle & turn pipeline
+│           ├── subconscious_engine.py     # Background memory, privacy filter & chapters
+│           ├── memory_and_context.py      # Context builder, memory search & rapport
+│           ├── commands_and_embeds.py     # /hub slash UI, embeds & admin commands
+│           ├── bot_discovery.py           # Cross-bot registry & two-wave coordination
+│           ├── media_engine.py            # Video/GIF grids, image hashing & memes
+│           ├── ai_services.py             # Vision, emojis, FLUX images, TTS & Whisper
+│           ├── text_and_parsers.py        # Output cleanup, tag parsing & local tools
+│           ├── core_system.py             # FileLock, RAM cache, HTTP pool & failovers
+│           ├── config.py                  # Shared constants, regexes & fallback lists
+│           └── test_framework.py          # Headless unit test suite
+├── manage_bots.bat                        # Windows launcher script
+├── manage_bots.sh                         # Linux/macOS launcher script
+├── universal_copy_paste_bot_template.py   # Template for creating new personas
 └── LICENSE
 ```
 
@@ -158,86 +134,85 @@ multi-agent-discord-framework/
 
 ### 1. Prerequisites
 * **Python 3.10+**
-* **API Keys:**
-  * One or more **Discord Bot Tokens** (with `Message Content Intent` and `Server Members Intent` enabled in the Discord Developer Portal).
-  * A **DeepInfra API Key** (for LLM text, Vision, Whisper STT, FLUX image generation, and MiMo TTS).
-  * *(Optional)* A **Giphy API Key** (for reaction GIF search).
+* **Discord Bot Token(s):** Enable **Message Content Intent** and **Server Members Intent** in the Discord Developer Portal.
+* **DeepInfra API Key:** Powers LLM text, vision, FLUX image generation, MiMo TTS, and Whisper transcription.
+* **Giphy API Key** *(optional)*: Enables reaction GIF search.
 
 ### 2. Installation
-Clone the repository and install the required Python dependencies:
-
 ```bash
 git clone https://github.com/disciplehazen/multi-agent-discord-framework.git
 cd multi-agent-discord-framework
 pip install discord.py requests python-dotenv Pillow opencv-python
 ```
 
-### 3. Launching the Supervisor & Real-Time Web-UI Control Plane
-Launch the unified process orchestrator and Web-UI dashboard using the included launcher scripts:
+### 3. Launching the Control Plane
+Start the process supervisor and web dashboard:
 
-* **Windows:**
-  ```cmd
-  manage_bots.bat
-  ```
-* **Linux / macOS:**
-  ```bash
-  chmod +x manage_bots.sh
-  ./manage_bots.sh
-  ```
-* **Run Offline Unit Test Suite:**
-  ```bash
-  ./manage_bots.sh --test
-  ```
+```bash
+python bots/bot_info/python_modules/orchestrator.py
+```
 
-Once launched:
-1. Open **`http://127.0.0.1:8765`** in your browser (all discovered bots start in `STOPPED` standby mode by default so you can choose which agents to launch, or pass `--autostart` to start all agents on boot).
-2. Open the **`🔑 API Keys & .env`** tab to save your `DEEPINFRA_TOKEN`, `GIPHY_TOKEN`, and bot tokens into `bots/bot_info/.env`.
-3. Open the **`🛠️ Bot Studio`** tab to create new bots (`[C] Create Bot Wizard`), edit model constants/prompts (`[E] Visual Config Editor`), or start/restart individual bots from the **`🖥️ Fleet & FinOps`** tab.
-4. *(Optional Remote Admin Access)* Click **`START PUBLIC TUNNEL`** in the Web-UI header to provision a secure HTTPS tunnel, or type `@BotName admin webui` in Discord to receive a private 1-click magic login link via DM.
+*(Optional CLI flags: `--autostart` to launch all bots immediately, `--hot-reload` to restart bots on code changes, or `--tunnel` to spin up a token-protected HTTPS admin link. You can also use `manage_bots.bat` on Windows or `./manage_bots.sh` on Linux/macOS.)*
+
+Once running, open the local URL printed in the console (default: `http://127.0.0.1:8765`):
+1. Open the **API Keys & .env** tab to save `DEEPINFRA_TOKEN`, optional `GIPHY_TOKEN`, and your Discord bot tokens.
+2. Open **Bot Studio** to create a new bot persona or adjust an existing bot's models and settings.
+3. Click **Start** on individual bot cards (or **Start All**) from the **Fleet & FinOps** tab.
 
 ---
 
-## In-Chat Command Suite
+## Running Tests
 
-Commands can be triggered via the **`/hub` slash command**, **`@BotName` mention**, **direct reply** to a bot's message, **keyword prefix** (e.g., `steward !whoami` or `kitty !chapters`), or **multi-bot broadcast** (`!bots status`). Damerau-Levenshtein ($\le 2$) fuzzy matching automatically corrects typos like `!whoam` or `!chaptrs`.
+The repository includes a headless `unittest` suite (`test_framework.py`) that mocks the Discord client so core systems can be verified locally or in CI without live API tokens:
 
-### User Commands & Interactive Hub
+```bash
+cd bots/bot_info/python_modules
+python test_framework.py
+```
+
+The test suite verifies model failover ranking, local math/syntax tools, the zero-PII privacy firewall, memory aging/eviction, perceptual image deduplication, meme caption rendering, two-wave multi-bot coordination, command typo tolerance, crash-loop quarantine, and the bot creation wizard.
+
+---
+
+## Discord Commands
+
+Most features are accessible via the interactive `/hub` slash command. Text commands also work via `@mention`, direct reply, bot keyword prefix, or `!bots` broadcast—with built-in typo tolerance for minor misspellings (e.g., `!whoam` → `!whoami`).
+
+### User Commands
 | Command | Description |
 | :--- | :--- |
-| `/hub [target] [private]` | Opens the all-in-one interactive **Dossier Hub** card with buttons for `[🗂️ Dossier]`, `[🌐 Social Graph]`, `[📖 Chapters]`, caller-isolated `[✏️ Manage My Facts]`, and `[⚙️ Admin Panel]`. |
-| `@BotName !whoami [name]` | Opens the interactive Dossier Hub & Affinity progress bar (`-100` to `+100`) for yourself or another member/bot. |
-| `@BotName !relationships` | Displays the agent's complete Server Social Graph (`Trusted Inner Circle`, `Friendly Allies`, `Comedic Foils`, and `Rivals`). |
-| `@BotName !chapters` | Displays rolling Episodic Session Chapters (storyline recaps synthesized by the Subconscious Engine). |
-| `@BotName !forgetme <keyword\|all>` | Removes specific matching facts (or wipes `all` personal facts) strictly from **your own** profile. |
-| `!bots status` / `!bots whoami` | Broadcasts a status or dossier check across all active bots in the channel simultaneously. |
-| `@BotName !help` | Displays the complete in-chat command reference. |
+| `/hub [target] [private]` | Opens the interactive control card to switch bot perspectives, view dossiers/relationships/chapters, and privately manage your own saved facts. |
+| `@Bot !whoami [name]` | Shows the bot's affinity bar, relationship tier, and saved facts for you (or another user/bot). |
+| `@Bot !relationships` | Displays the bot's server social graph grouped by relationship tier. |
+| `@Bot !chapters` | Displays archived storyline recaps ("chapters") for the current channel. |
+| `@Bot !forgetme <keyword\|all>` | Deletes matching facts (or all personal facts) from your own profile. |
+| `!bots status` / `!bots whoami` | Broadcasts a status or dossier check across all active bots. |
+| `@Bot !help` | Displays the in-chat command reference. |
 
-### Administrator Channel, Web-UI & Memory Controls
+### Admin Commands
 | Command | Description |
 | :--- | :--- |
-| `@BotName admin webui` | Sends a verified Server Administrator a private 1-click magic login link to the live Web-UI Control Plane via DM. |
-| `@BotName admin status` | Shows channel configuration, active media flags, welcome greeter state, and memory counts. |
-| `@BotName admin enable` / `disable` | Enables or disables the agent in the current channel. |
-| `@BotName admin welcome <on\|off\|test>` | Enables, disables, or previews in-character server-join welcome messages in the current channel. |
-| `@BotName admin reactonly on` / `off` | Toggles silent emoji-reaction-only mode in the current channel. |
-| `@BotName admin chances <resp> <emoji>` | Sets baseline spontaneous chime-in (`0.0–1.0`) and emoji reaction (`0.0–1.0`) probabilities. |
-| `@BotName admin random <minutes>` | Sets the unprompted periodic post timer in minutes (`0` = disabled). |
-| `@BotName admin temp <0.1-1.5>` | Adjusts the baseline LLM creativity temperature for the current channel. |
-| `@BotName admin features <type> <on\|off>` | Toggles `vision`, `gifs`, `image` (images & memes), or `voice` per channel. |
-| `@BotName admin memory` | Displays a salience-tagged snapshot of learned Server Lore, Shared General Facts, and User Profiles. |
-| `@BotName admin learn <fact>` | Manually adds or consolidates a server-specific lore entry (protected by the Zero-PII Firewall). |
-| `@BotName admin learngeneral <fact>` | Manually adds or consolidates a shared universal knowledge fact across all agents. |
-| `@BotName admin learnuser <user> \| <fact>` | Manually adds or consolidates a fact in a specific user's or bot's dossier. |
-| `@BotName admin forget <keyword>` | Purges any server lore, general fact, or user dossier entry matching `<keyword>`. |
-| `@BotName !clearmemory` | Wipes short-term conversation history and recent generated media cache for the current channel. |
+| `@Bot admin status` | Shows channel settings, enabled media features, and memory counts. |
+| `@Bot admin enable` / `disable` | Enables or disables the bot in the current channel. |
+| `@Bot admin reactonly on` / `off` | Toggles silent emoji-reaction-only mode. |
+| `@Bot admin welcome <on\|off\|status\|test>` | Configures or previews in-character welcome greetings for new server members. |
+| `@Bot admin chances <resp> <emoji>` | Sets spontaneous chime-in (`0.0–1.0`) and emoji reaction (`0.0–1.0`) probabilities. |
+| `@Bot admin random <minutes>` | Sets the idle conversation timer in minutes (`0` = disabled). |
+| `@Bot admin temp <0.1-1.5>` | Adjusts response creativity for the current channel. |
+| `@Bot admin features <type> <on\|off>` | Toggles `vision`, `gifs`, `image`, or `voice` per channel. |
+| `@Bot admin memory` | Displays a snapshot of server lore, general facts, and user profiles. |
+| `@Bot admin learn <fact>` | Manually adds server lore (also supports `admin learngeneral` and `admin learnuser <user> \| <fact>`). |
+| `@Bot admin forget <keyword>` | Removes matching entries across memory stores. |
+| `@Bot admin webui` | DMs your private admin login link for the web control plane. |
+| `@Bot !clearmemory` | Clears short-term chat history and recent media cache for the current channel. |
 
 ---
 
 ## Creating Custom Personas
 
-You can spin up new autonomous agents with full access to shared perceptual vision, custom meme generation, voice synthesis, and cross-agent discovery in two ways:
-1. **Via the Web-UI Bot Studio (Recommended):** Open `http://127.0.0.1:8765` $\rightarrow$ **`Bot Studio`** tab, enter the Bot Name, Discord Token, Trigger Keywords, and System Prompt Identity, and click **`Create Bot & Start Immediately`**. The supervisor automatically writes `bots/<name>.py`, registers `<NAME>_DISCORD_TOKEN` in `bots/bot_info/.env`, validates the AST, and spawns the agent.
-2. **Via Template Script:** Copy `universal_copy_paste_bot_template.py` into `bots/` (e.g., `bots/archivist_agent.py`) and customize `TOKEN`, `TRIGGER_KEYWORDS`, and `get_system_prompt()`.
+You can add a new autonomous bot in two ways:
+1. **Web Dashboard:** Open the **Bot Studio** tab, fill in a name, Discord token, and character prompt, and click **Create Bot**.
+2. **Manual Template:** Copy `universal_copy_paste_bot_template.py` into `bots/`, customize its prompt and constants (`TEXT_MODEL`, `TRIGGER_KEYWORDS`, `TEMPERATURE`, etc.), and add its token to `bots/bot_info/.env`.
 
 ---
 
