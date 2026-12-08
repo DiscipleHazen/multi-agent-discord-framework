@@ -13,6 +13,7 @@ __pycache__/
 cloudflared
 cloudflared.exe
 **/orchestrator.pid
+**/orchestrator_daemon.pid
 
 # Bot Memory and Logs
 bots/bot_info/bot_logs/*
