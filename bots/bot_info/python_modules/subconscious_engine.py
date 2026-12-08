@@ -20,6 +20,7 @@ from core_system import (
     load_json_file,
     is_model_circuit_open,
     rank_models_by_ewma_latency,
+    record_model_outcome,
 )
 
 # ==============================================================================
@@ -1231,6 +1232,12 @@ def build_subconscious_context_injection(
     return ("\n" + "\n".join(bullets)) if bullets else "", semantic_tags
 
 
+def _is_qwen3_thinking_model(model_name: str) -> bool:
+    """Returns True for Qwen3 hybrid thinking models (which enable <think> reasoning by default)."""
+    low = (model_name or "").strip().lower()
+    return "qwen3" in low and "instruct" not in low
+
+
 def _extract_balanced_json(raw_text: str) -> str | None:
     if not raw_text:
         return None
@@ -1421,19 +1428,35 @@ async def run_subconscious_cognitive_turn(
     )
 
     res = None
-    for cand_m in ranked_sub_models[:2]:
+    parsed = None
+    last_status = "api_skipped"
+    last_raw_len = 0
+    last_finish_reason = "unknown"
+    last_parse_err = None
+    attempted_models = 0
+
+    for cand_m in ranked_sub_models:
+        if attempted_models >= 2:
+            break
         if is_model_circuit_open(f"{endpoint_label}:{cand_m}") and len(ranked_sub_models) > 1:
             continue
+        attempted_models += 1
         model_to_use = cand_m
+        is_thinking_m = _is_qwen3_thinking_model(model_to_use)
+        user_msg_content = f"{sub_prompt}\n/no_think" if is_thinking_m else sub_prompt
         payload = {
             "model": model_to_use,
             "messages": [
                 {"role": "system", "content": "Output ONLY a single valid JSON object. Do NOT output <think> tags or markdown prose."},
-                {"role": "user", "content": sub_prompt},
+                {"role": "user", "content": user_msg_content},
             ],
             "temperature": 0.15,
-            "max_tokens": 650,
+            "max_tokens": 900,
+            "response_format": {"type": "json_object"},
         }
+        if is_thinking_m:
+            payload["reasoning_effort"] = "none"
+
         res = await post_with_backoff(
             api_url,
             headers={"Authorization": f"Bearer {api_key}"},
@@ -1442,27 +1465,65 @@ async def run_subconscious_cognitive_turn(
             max_retries=1,
             bot_name=f"{my_bot_name}:Subconscious",
         )
-        if res is not None and res.status_code == 200:
-            break
+        # Compatibility fallback if a non-DeepInfra OpenAI-compatible proxy rejects optional params
+        if res is not None and res.status_code in (400, 422):
+            compat_payload = {k: v for k, v in payload.items() if k not in ("reasoning_effort", "response_format")}
+            res = await post_with_backoff(
+                api_url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json_payload=compat_payload,
+                timeout=(6, 14),
+                max_retries=1,
+                bot_name=f"{my_bot_name}:Subconscious",
+            )
 
-    if not res or res.status_code != 200:
-        st_code = getattr(res, "status_code", "TIMEOUT")
-        print(f"[{my_bot_name}] [SUBCONSCIOUS API WARN] Model '{model_to_use}' returned {st_code}")
+        if not res or res.status_code != 200:
+            last_status = "api_skipped"
+            continue
+
+        try:
+            body = res.json()
+            choices = body.get("choices") if isinstance(body, dict) else None
+            first_choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+            msg_obj = first_choice.get("message") if isinstance(first_choice.get("message"), dict) else {}
+            raw_content = str(msg_obj.get("content") or "").strip()
+            last_raw_len = len(raw_content)
+            last_finish_reason = str(first_choice.get("finish_reason") or "unknown")
+            json_str = _extract_balanced_json(raw_content)
+            if not json_str:
+                last_status = "no_json"
+                if raw_content:
+                    # Non-empty truncated/non-JSON output was counted as HTTP 200 success by post_with_backoff
+                    record_model_outcome(f"{endpoint_label}:{model_to_use}", success=False)
+                continue
+            cand_parsed = json.loads(json_str)
+            if not isinstance(cand_parsed, dict):
+                last_status = "no_json"
+                record_model_outcome(f"{endpoint_label}:{model_to_use}", success=False)
+                continue
+            parsed = cand_parsed
+            break
+        except Exception as e:
+            last_status = "parse_error"
+            last_parse_err = e
+            record_model_outcome(f"{endpoint_label}:{model_to_use}", success=False)
+            continue
+
+    if parsed is None:
+        if last_status == "api_skipped":
+            st_code = getattr(res, "status_code", "TIMEOUT")
+            print(f"[{my_bot_name}] [SUBCONSCIOUS API WARN] Model '{model_to_use}' returned {st_code}")
+        elif last_status == "no_json":
+            print(
+                f"[{my_bot_name}] [SUBCONSCIOUS JSON WARN] No balanced JSON found in output "
+                f"from '{model_to_use}' ({last_raw_len} chars, finish_reason={last_finish_reason})"
+            )
+        else:
+            print(f"[{my_bot_name}] [SUBCONSCIOUS PARSE WARN] Model '{model_to_use}': {last_parse_err}")
         if shared_cache_file and not bot_thought_text and bot_reply_text:
             fb_t = synthesize_fallback_inner_thought(bot_reply_text, speaker_name=speaker_name)
             save_bot_thought_subtext(shared_cache_file, channel_id, my_bot_name, fb_t, speaker_name=speaker_name)
-        return {"status": "api_skipped", "bot": my_bot_name}
-
-    try:
-        raw_content = res.json().get("choices", [{}])[0].get("message", {}).get("content", "").strip()
-        json_str = _extract_balanced_json(raw_content)
-        if not json_str:
-            print(f"[{my_bot_name}] [SUBCONSCIOUS JSON WARN] No balanced JSON found in output ({len(raw_content)} chars)")
-            return {"status": "no_json", "bot": my_bot_name}
-        parsed = json.loads(json_str)
-    except Exception as e:
-        print(f"[{my_bot_name}] [SUBCONSCIOUS PARSE WARN] {e}")
-        return {"status": "parse_error", "bot": my_bot_name}
+        return {"status": last_status, "bot": my_bot_name}
 
     # Lazy import from memory_and_context to avoid circular imports at module load time
     from memory_and_context import (

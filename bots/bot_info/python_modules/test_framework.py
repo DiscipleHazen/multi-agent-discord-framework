@@ -360,6 +360,113 @@ class TestMainBotAndOrchestrator(unittest.TestCase):
         )
         self.assertIn("Multi-Agent Server Hub", hub_embed.title)
 
+    def test_empty_completion_detection_and_subconscious_failover(self):
+        from unittest.mock import patch
+
+        class _MockResp:
+            def __init__(self, status_code, body_dict):
+                self.status_code = status_code
+                self._body = body_dict
+                self.content = json.dumps(body_dict).encode("utf-8")
+                self.headers = {"Content-Type": "application/json"}
+
+            def json(self):
+                return self._body
+
+        # 1. post_with_backoff records failure on HTTP 200 with empty message.content (reasoning-only)
+        test_model = "Test/ReasoningOnly-Model"
+        ckey = f"completions:{test_model}"
+        core_system._MODEL_TELEMETRY_STATE.pop(ckey, None)
+        core_system._MODEL_CIRCUIT_STATE.pop(ckey, None)
+        empty_resp = _MockResp(
+            200,
+            {
+                "choices": [{
+                    "message": {"role": "assistant", "content": "", "reasoning_content": "Thinking..."},
+                    "finish_reason": "length",
+                }],
+                "usage": {"prompt_tokens": 500, "completion_tokens": 650},
+            },
+        )
+
+        class _FakeSession:
+            def post(self, *args, **kwargs):
+                return empty_resp
+
+        with patch.object(core_system, "get_http_session", return_value=_FakeSession()):
+            res = asyncio.run(
+                core_system.post_with_backoff(
+                    "https://api.deepinfra.com/v1/openai/chat/completions",
+                    headers={"Authorization": "Bearer test"},
+                    json_payload={"model": test_model, "messages": [{"role": "user", "content": "hi"}]},
+                    max_retries=1,
+                    bot_name="TestBot",
+                )
+            )
+        self.assertIsNotNone(res)
+        tel = core_system.get_all_model_telemetry().get(ckey, {})
+        self.assertEqual(tel.get("failures"), 1)
+        self.assertEqual(tel.get("completion_tokens"), 650)
+        core_system._MODEL_TELEMETRY_STATE.pop(ckey, None)
+        core_system._MODEL_CIRCUIT_STATE.pop(ckey, None)
+
+        # 2. run_subconscious_cognitive_turn disables Qwen3 thinking and fails over on 0-char output
+        seen_payloads = []
+        valid_sub_json = json.dumps({
+            "user_facts": [], "server_lore": [], "general_facts": [], "rapport_updates": [],
+            "room_state": {
+                "active_topic": "image requests", "room_vibe": "playful",
+                "conversational_pace": "normal", "pace_guidance": "keep it punchy",
+                "exhausted_jokes": [], "semantic_tags": ["art"], "active_props": [], "open_hook": "",
+            },
+            "bot_state": {"mood": "Amused", "inner_thought": "Make the lawn chair majestic.", "arc_note": ""},
+        })
+
+        async def _fake_post(url, headers, json_payload, **kwargs):
+            seen_payloads.append(json_payload)
+            if len(seen_payloads) == 1:
+                return empty_resp
+            return _MockResp(
+                200,
+                {
+                    "choices": [{"message": {"role": "assistant", "content": valid_sub_json}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 400, "completion_tokens": 110},
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            scache = os.path.join(tmpdir, "shared_image_cache.json")
+            with patch.object(subconscious_engine, "post_with_backoff", side_effect=_fake_post), \
+                 patch.object(subconscious_engine, "rank_models_by_ewma_latency", side_effect=lambda models, ep: list(models)), \
+                 patch.object(subconscious_engine, "is_model_circuit_open", return_value=False):
+                out = asyncio.run(
+                    subconscious_engine.run_subconscious_cognitive_turn(
+                        channel_id=12345,
+                        trigger_message_id=99999,
+                        speaker_name="Sam",
+                        user_message="draw a lawn chair in space",
+                        bot_reply_text="Hehehe alright here you go!",
+                        my_bot_name="Peter Griffin",
+                        raw_history=[{"role": "user", "author_name": "Sam", "content": "draw a lawn chair in space"}],
+                        user_profiles_file=os.path.join(tmpdir, "uprof.json"),
+                        long_term_memory_file=os.path.join(tmpdir, "ltm.json"),
+                        general_knowledge_file=os.path.join(tmpdir, "gk.json"),
+                        shared_cache_file=scache,
+                        api_key="test-key",
+                        api_url="https://api.deepinfra.com/v1/openai/chat/completions",
+                    )
+                )
+            self.assertEqual(out.get("status"), "ok")
+            self.assertEqual(len(seen_payloads), 2)
+            self.assertEqual(seen_payloads[0]["model"], "Qwen/Qwen3-30B-A3B")
+            self.assertEqual(seen_payloads[0].get("reasoning_effort"), "none")
+            self.assertEqual(seen_payloads[0].get("response_format"), {"type": "json_object"})
+            self.assertIn("/no_think", seen_payloads[0]["messages"][1]["content"])
+            self.assertEqual(seen_payloads[1]["model"], "Qwen/Qwen2.5-72B-Instruct")
+            self.assertNotIn("reasoning_effort", seen_payloads[1])
+            saved_cache = core_system.load_json_file(scache, {})
+            self.assertEqual(saved_cache["_room_state"][12345]["active_topic"], "image requests")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

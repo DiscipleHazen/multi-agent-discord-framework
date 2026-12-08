@@ -1,6 +1,8 @@
 # API Keys and Secrets
 .env
 bots/bot_info/.env
+.clinerules/
+.clineignore
 
 # Local Editor Settings
 .vscode/

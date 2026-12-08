@@ -293,6 +293,7 @@ async def post_with_backoff(
 
                 p_toks = 0
                 c_toks = 0
+                empty_chat_reason = None
                 ctype = res.headers.get("Content-Type", "").lower()
                 if "application/json" in ctype:
                     try:
@@ -302,6 +303,26 @@ async def post_with_backoff(
                             if isinstance(usage_d, dict):
                                 p_toks = int(usage_d.get("prompt_tokens", 0) or 0)
                                 c_toks = int(usage_d.get("completion_tokens", 0) or 0)
+                            choices = parsed_json.get("choices")
+                            if isinstance(choices, list):
+                                if not choices:
+                                    empty_chat_reason = "empty choices list"
+                                elif isinstance(choices[0], dict) and isinstance(choices[0].get("message"), dict):
+                                    first_choice = choices[0]
+                                    msg_d = first_choice["message"]
+                                    content_val = msg_d.get("content")
+                                    has_text = (
+                                        (isinstance(content_val, str) and bool(content_val.strip()))
+                                        or (isinstance(content_val, list) and bool(content_val))
+                                    )
+                                    has_tools = bool(msg_d.get("tool_calls") or msg_d.get("function_call"))
+                                    if not has_text and not has_tools:
+                                        fin_r = first_choice.get("finish_reason") or "unknown"
+                                        has_reasoning = bool(msg_d.get("reasoning_content") or msg_d.get("reasoning"))
+                                        empty_chat_reason = (
+                                            f"empty message.content (finish_reason={fin_r}"
+                                            + (", reasoning_only=True)" if has_reasoning else ")")
+                                        )
                     except Exception:
                         reset_next = True
                         record_model_outcome(circuit_key, success=False, elapsed_sec=req_elapsed)
@@ -310,6 +331,22 @@ async def post_with_backoff(
                         print(f"[{bot_name}] [WARN] Truncated/corrupt JSON in HTTP 200 from {endpoint_label}; retrying ({attempt + 1}/{effective_retries})...")
                         await asyncio.sleep(1.2 * (attempt + 1) + random.uniform(0.08, 0.3))
                         continue
+
+                if empty_chat_reason:
+                    record_model_outcome(
+                        circuit_key, success=False, elapsed_sec=req_elapsed,
+                        prompt_tokens=p_toks, completion_tokens=c_toks
+                    )
+                    if glitch_tracker is not None:
+                        glitch_tracker.append(f"{empty_chat_reason} on attempt {attempt + 1}")
+                    print(
+                        f"[{bot_name}] [WARN] Empty completion from {endpoint_label} ({empty_chat_reason}); "
+                        f"attempt {attempt + 1}/{effective_retries}."
+                    )
+                    if attempt + 1 < effective_retries:
+                        await asyncio.sleep(1.2 * (attempt + 1) + random.uniform(0.08, 0.3))
+                        continue
+                    return res
 
                 record_model_outcome(
                     circuit_key, success=True, elapsed_sec=req_elapsed,
