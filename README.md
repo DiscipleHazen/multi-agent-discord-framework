@@ -123,7 +123,7 @@ multi-agent-discord-framework/
 │           ├── config.py                  # Shared constants, regexes & fallback lists
 │           └── test_framework.py          # Headless unit test suite
 ├── manage_bots.bat                        # Windows launcher script
-├── manage_bots.sh                         # Linux/macOS launcher script
+├── manage_bots.sh                         # Linux/macOS SSH-safe daemon launcher (auto-detects .venv)
 ├── universal_copy_paste_bot_template.py   # Template for creating new personas
 └── LICENSE
 ```
@@ -134,25 +134,57 @@ multi-agent-discord-framework/
 
 ### 1. Prerequisites
 * **Python 3.10+**
+  * *Ubuntu / Debian / WSL:* Install the virtual environment module first to avoid PEP 668 `externally-managed-environment` errors:
+    ```bash
+    sudo apt update && sudo apt install -y python3-venv
+    ```
 * **Discord Bot Token(s):** Enable **Message Content Intent** and **Server Members Intent** in the Discord Developer Portal.
 * **DeepInfra API Key:** Powers LLM text, vision, FLUX image generation, MiMo TTS, and Whisper transcription.
 * **Giphy API Key** *(optional)*: Enables reaction GIF search.
 
 ### 2. Installation
+
+#### Linux / macOS / WSL (Recommended: `.venv` in Repository Root)
 ```bash
 git clone https://github.com/disciplehazen/multi-agent-discord-framework.git
 cd multi-agent-discord-framework
+python3 -m venv .venv
+source .venv/bin/activate
+pip install discord.py requests python-dotenv Pillow opencv-python
+```
+*(Tip: On headless Linux servers or WSL without GUI libraries, use `opencv-python-headless` instead of `opencv-python` if you encounter a missing `libGL.so.1` error.)*
+
+#### Windows
+```powershell
+git clone https://github.com/disciplehazen/multi-agent-discord-framework.git
+cd multi-agent-discord-framework
+python -m venv .venv
+.venv\Scripts\Activate.ps1
 pip install discord.py requests python-dotenv Pillow opencv-python
 ```
 
 ### 3. Launching the Control Plane
-Start the process supervisor and web dashboard:
+
+#### Linux / macOS / WSL (SSH-Safe Background Daemon)
+`manage_bots.sh` automatically detects the `.venv` folder in the repository root (no need to manually activate `.venv` each time) and provides an interactive control menu:
+
+```bash
+chmod +x manage_bots.sh
+./manage_bots.sh
+```
+
+You can also pass CLI commands directly:
+* `./manage_bots.sh start` *(add `--autostart`, `--hot-reload`, or `--tunnel`)*
+* `./manage_bots.sh status` | `logs` | `restart` | `stop` | `fg`
+
+#### Windows or Direct Python Launch
+With your `.venv` activated (or using `manage_bots.bat` on Windows):
 
 ```bash
 python bots/bot_info/python_modules/orchestrator.py
 ```
 
-*(Optional CLI flags: `--autostart` to launch all bots immediately, `--hot-reload` to restart bots on code changes, or `--tunnel` to spin up a token-protected HTTPS admin link. You can also use `manage_bots.bat` on Windows or `./manage_bots.sh` on Linux/macOS.)*
+*(Optional CLI flags: `--autostart` to launch all bots immediately, `--hot-reload` to restart bots on code changes, or `--tunnel` to spin up a token-protected HTTPS admin link.)*
 
 Once running, open the local URL printed in the console (default: `http://127.0.0.1:8765`):
 1. Open the **API Keys & .env** tab to save `DEEPINFRA_TOKEN`, optional `GIPHY_TOKEN`, and your Discord bot tokens.
@@ -163,8 +195,14 @@ Once running, open the local URL printed in the console (default: `http://127.0.
 
 ## Running Tests
 
-The repository includes a headless `unittest` suite (`test_framework.py`) that mocks the Discord client so core systems can be verified locally or in CI without live API tokens:
+The repository includes a headless `unittest` suite (`test_framework.py`) that mocks the Discord client so core systems can be verified locally or in CI without live API tokens.
 
+On Linux/macOS/WSL:
+```bash
+./manage_bots.sh --test
+```
+
+Or manually with `.venv` activated:
 ```bash
 cd bots/bot_info/python_modules
 python test_framework.py

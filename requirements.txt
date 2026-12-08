@@ -1,0 +1,5 @@
+discord.py
+requests
+python-dotenv
+Pillow
+opencv-python-headless

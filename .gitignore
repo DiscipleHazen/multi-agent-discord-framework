@@ -33,6 +33,7 @@ bots/bot_info/config_files/*
 # Virtual Environments (if added later)
 venv/
 env/
+.venv/
 
 # Ignored Bot Scripts
 bots/*.py

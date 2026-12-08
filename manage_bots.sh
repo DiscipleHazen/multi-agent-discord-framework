@@ -3,6 +3,8 @@
 # DISCORD MULTI-AGENT AI FRAMEWORK v4.2 — SSH-SAFE BACKGROUND DAEMON MANAGER
 # ==============================================================================
 # Features:
+#   - Automatically detects and uses the repository root .venv/bin/python when
+#     present (exporting VIRTUAL_ENV and PATH for child bot processes).
 #   - Launches orchestrator.py + Web-UI detached in the background (nohup + setsid
 #     + disown) on 0.0.0.0:8765 so you can close your SSH terminal and keep bots
 #     and the Web-UI running 24/7.
@@ -49,15 +51,21 @@ mkdir -p "$LOG_DIR" "${BOT_INFO_DIR}/short_term_memory" "${BOT_INFO_DIR}/long_te
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="$(cd "$(dirname "$ORCHESTRATOR_PATH")" && pwd):${PYTHONPATH:-}"
 
-PYTHON_BIN="python3"
-if ! command -v python3 >/dev/null 2>&1; then
+VENV_DIR="${SCRIPT_DIR}/.venv"
+if [ -x "${VENV_DIR}/bin/python" ]; then
+    PYTHON_BIN="${VENV_DIR}/bin/python"
+    export VIRTUAL_ENV="${VENV_DIR}"
+    export PATH="${VENV_DIR}/bin:${PATH}"
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+else
     PYTHON_BIN="python"
 fi
 
 get_running_pid() {
     local cand_pid=""
     if [ -f "$PID_FILE" ]; then
-        cand_pid="$($PYTHON_BIN -c "import json,sys; d=json.load(open('$PID_FILE')); print(d.get('pid',''))" 2>/dev/null || true)"
+        cand_pid="$("$PYTHON_BIN" -c "import json,sys; d=json.load(open('$PID_FILE')); print(d.get('pid',''))" 2>/dev/null || true)"
         if [ -n "$cand_pid" ] && kill -0 "$cand_pid" 2>/dev/null; then
             echo "$cand_pid"
             return 0
@@ -80,7 +88,7 @@ get_running_pid() {
 }
 
 print_connection_info() {
-    $PYTHON_BIN - "$STATE_FILE" "$ENV_FILE" "$PID_FILE" <<'PYEOF'
+    "$PYTHON_BIN" - "$STATE_FILE" "$ENV_FILE" "$PID_FILE" <<'PYEOF'
 import json, os, socket, sys
 
 state_file, env_file, pid_file = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -287,7 +295,7 @@ if [ $# -gt 0 ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# INTERACTIVESSH / TERMINAL CONTROL MENU
+# INTERACTIVE SSH / TERMINAL CONTROL MENU
 # ------------------------------------------------------------------------------
 RUNNING_PID="$(get_running_pid || true)"
 
