@@ -16,10 +16,10 @@ Running several AI bots in one server typically leads to practical systems probl
 ## Key Features
 
 ### 1. Web Control Plane & Process Supervisor (`orchestrator.py`, `web_dashboard.html`)
-* **Zero-Framework Web Dashboard:** Built using pure Python `asyncio` (HTTP + Server-Sent Events) and vanilla HTML/CSS/JavaScript—requiring no Flask, FastAPI, or frontend build step.
+* **Zero-Framework Web Dashboard (Localhost-Only & Token-Authenticated):** Built using pure Python `asyncio` (HTTP + Server-Sent Events) and vanilla HTML/CSS/JavaScript—requiring no Flask, FastAPI, or frontend build step. Strictly binds to `127.0.0.1` by default (blocking external LAN exposure) and supports `/?token=<TOKEN>` magic-link authentication synced with `bots/bot_info/.env`.
 * **Process Supervision & Crash Quarantine:** Automatically discovers bot scripts, reads per-process RAM and CPU usage directly from the OS (without external dependencies like `psutil`), supports syntax-validated hot-reloading, and automatically quarantines bots stuck in a rapid crash loop so they do not spam the Discord gateway.
 * **Live Cost & Health Telemetry:** Tracks API token consumption, estimates real-time DeepInfra spend per model, monitors response latency and failure rates, and streams live logs to the browser.
-* **Browser-Based Administration:** Create new bot personas, edit scripts with Python syntax verification before saving, manage `.env` secrets, inspect or pin saved memories, tune per-bot/per-channel settings, visualize relationships on an interactive canvas, and optionally start a token-authenticated HTTPS tunnel for remote admin access.
+* **Browser-Based Administration & Dark-Mode Social Graph:** Create new bot personas, edit scripts with Python syntax verification before saving, manage `.env` secrets, inspect or pin saved memories, tune per-bot/per-channel settings, and optionally start a token-authenticated HTTPS tunnel for remote admin access. The **Social Graph** tab merges bot identities canonically with live Discord display names, prunes stale/deleted bots from the active roster, renders reciprocal relationships as offset quadratic Bézier curves colored along a continuous `-100` (dark red) → `0` (neutral gray) → `+100` (vibrant green) affinity gradient with pan/zoom controls, and opens a click-to-inspect side panel showing effective affinity, transient friction, familiarity, live 2D bot mood, vibe notes, and stored receipts.
 
 ### 2. Multi-Process Concurrency & API Reliability (`core_system.py`, `main_bot.py`)
 * **Cross-Process Safe Storage:** Each bot runs in its own OS process. A custom file lock prevents race conditions when bots update shared JSON state. If a process terminates unexpectedly while holding a lock, other processes check the OS process table and clear the stale lock immediately. Writes use temporary files with atomic swaps (`os.replace`) and an in-memory cache to skip redundant disk I/O.
@@ -33,11 +33,11 @@ Running several AI bots in one server typically leads to practical systems probl
 * **Natural Follow-Ups & Floor Yielding:** Supports brief multi-turn follow-up exchanges without requiring an `@mention` on every line, yields the floor when another bot is already in an active 1-on-1 conversation, and scales spontaneous chime-ins dynamically based on chat activity and user rapport.
 
 ### 4. Background Memory, Privacy Firewall & Dynamic Relationships (`subconscious_engine.py`, `memory_and_context.py`)
-* **Non-Blocking Background Analysis:** After a bot sends its Discord reply, a single background worker analyzes the exchange with zero added typing latency—updating the room's active topic, tracking temporary scene props, extracting long-term facts, and archiving periodic storyline summaries ("chapters").
-* **3-Tier Memory with Pinning & Aging:** Separates knowledge into **User Dossiers**, **Server Lore**, and **General Knowledge**. High-priority details (core identity facts and user boundaries) stay pinned permanently, while minor situational details gradually fade in priority unless referenced again. Relevant memories are filtered using keyword specificity so common words never trigger unrelated facts.
-* **Built-In Privacy Firewall:** Every candidate memory passes through a deterministic filter before saving—automatically stripping last names from full names (retaining first names only) and blocking sensitive data such as street addresses, emails, phone numbers, SSNs, IP addresses, payment card numbers, passwords, and API keys.
-* **Dynamic Relationships:** Maintains evolving affinity scores (`-100` to `+100`) for both human members and fellow bots. Relationships thaw naturally after apologies, dampen rapid compliment spam within a single session, and factor in group dynamics (such as defending a friend).
-* **Anti-Repetition & Context Budgeting:** Strips leaked metadata, blocks verbatim user echoing, flags repeated sentence openings, overused emotes, stale jokes, and repetitive phrasing patterns, and compacts older middle history to stay within a token budget.
+* **Non-Blocking Background Analysis & 2D Continuous Mood:** After a bot sends its Discord reply, a single background leader analyzes the exchange with zero added typing latency—updating the room's active topic, tracking temporary scene props, extracting long-term facts, and archiving periodic storyline summaries ("chapters"). Each bot tracks continuous 2D Russell Circumplex mood (`valence`, `arousal` in `[-1.0, 1.0]`) with wall-clock Ornstein-Uhlenbeck mean reversion toward persona baselines, while non-leader bots stay synced via lightweight mood nudges and deterministic decay ticks.
+* **3-Tier Memory with Live Ebbinghaus Strengthening, `SUPERSEDE` & Mood-Congruent Recall:** Separates knowledge into **User Dossiers**, **Server Lore**, and **General Knowledge**. High-priority details (`CORE`/`BOUNDARY`) stay pinned permanently, `SUPERSEDE` replaces outdated conflicting facts in-place, and retrieved memories increment their Ebbinghaus `R:N` recall counter (with disk-write cooldown) to strengthen retention. Hybrid Okapi BM25 retrieval also applies Bower's Mood-Congruent Recall, boosting `RECEIPT` and negative-tagged memories when a bot's effective affinity or mood valence is negative.
+* **Built-In Privacy Firewall:** Every candidate memory and behavioral receipt passes through a deterministic filter before saving—automatically stripping last names from full names (retaining first names only) and blocking sensitive data such as street addresses, emails, phone numbers, SSNs, IP addresses, payment card numbers, passwords, and API keys.
+* **Dynamic Relationships (`-100` to `+100`):** Combines Prospect Theory asymmetric loss aversion (`λ = 1.6`), directional boundary inertia, and `1/sqrt(k)` session diminishing returns with fast-decaying transient friction (`effective_affinity = clip(w + f, -100, 100)`) and saturating familiarity. Applies `±3` Schmitt-Trigger hysteresis across 5 persona-neutral stances (`Hostile & Petty`, `Salty & Snippy`, `Neutral & Casual`, `Warm & Comfortable`, `Inner Circle`), wires Heider's Structural Balance triadic updates for group interactions, and maintains per-relationship vibe notes alongside a grounded behavioral receipts ledger.
+* **Conversational Cadence, Crutch Cooldowns & Anti-Looping:** Tracks a 0ms per-channel human message-length EMA (`L_ema`) to set dynamic response length budgets and proportional token caps, layers a rolling crutch detector (flagging overused `*stage directions*`, em-dashes, repeated openers, and signature tropes) alongside `zlib` NCD structural loop detection, supports lightweight reaction-only acknowledgments for brief low-effort replies, strips leaked metadata, and compacts older middle history to stay within a token budget.
 
 ### 5. Multimodal Vision, Memes, Bidirectional Voice & Local Tools (`media_engine.py`, `ai_services.py`, `text_and_parsers.py`)
 * **Video & GIF Storyboarding:** Uses OpenCV and Pillow (bounded by a concurrency semaphore to cap CPU/RAM spikes) to extract 4 sharp, distinct chronological keyframes from videos, animated GIFs, WebPs, and stickers, stitching them into a numbered 2x2 grid for single-call vision analysis.
@@ -166,7 +166,7 @@ pip install discord.py requests python-dotenv Pillow opencv-python
 ### 3. Launching the Control Plane
 
 #### Linux / macOS / WSL (SSH-Safe Background Daemon)
-`manage_bots.sh` automatically detects the `.venv` folder in the repository root (no need to manually activate `.venv` each time) and provides an interactive control menu:
+`manage_bots.sh` automatically detects the `.venv` folder in the repository root (no need to manually activate `.venv` each time), launches the orchestrator cleanly detached from the terminal (`nohup` + `setsid` + `disown`, with `SIGHUP` ignored) bound strictly to `127.0.0.1`, and provides an interactive control menu:
 
 ```bash
 chmod +x manage_bots.sh
@@ -177,6 +177,8 @@ You can also pass CLI commands directly:
 * `./manage_bots.sh start` *(add `--autostart`, `--hot-reload`, or `--tunnel`)*
 * `./manage_bots.sh status` | `logs` | `restart` | `stop` | `fg`
 
+*(WSL Tip: To keep detached background daemons alive after closing all WSL/SSH terminals on Windows, add `instanceIdleTimeout=-1` and `vmIdleTimeout=-1` under `[wsl2]` in your Windows `%UserProfile%\.wslconfig` file, then restart WSL with `wsl --shutdown`.)*
+
 #### Windows or Direct Python Launch
 With your `.venv` activated (or using `manage_bots.bat` on Windows):
 
@@ -186,7 +188,7 @@ python bots/bot_info/python_modules/orchestrator.py
 
 *(Optional CLI flags: `--autostart` to launch all bots immediately, `--hot-reload` to restart bots on code changes, or `--tunnel` to spin up a token-protected HTTPS admin link.)*
 
-Once running, open the local URL printed in the console (default: `http://127.0.0.1:8765`):
+Once running, open the localhost magic link printed in the console (default: `http://127.0.0.1:8765/?token=<TOKEN>`):
 1. Open the **API Keys & .env** tab to save `DEEPINFRA_TOKEN`, optional `GIPHY_TOKEN`, and your Discord bot tokens.
 2. Open **Bot Studio** to create a new bot persona or adjust an existing bot's models and settings.
 3. Click **Start** on individual bot cards (or **Start All**) from the **Fleet & FinOps** tab.
@@ -208,7 +210,7 @@ cd bots/bot_info/python_modules
 python test_framework.py
 ```
 
-The test suite verifies model failover ranking, local math/syntax tools, the zero-PII privacy firewall, memory aging/eviction, perceptual image deduplication, meme caption rendering, two-wave multi-bot coordination, command typo tolerance, crash-loop quarantine, and the bot creation wizard.
+The test suite verifies model failover ranking, local math/syntax tools, the zero-PII privacy firewall, 2D OU mood decay, Prospect Theory affinity dynamics, `SUPERSEDE` replacement, mood-congruent BM25 recall and `R:N` strengthening, EMA cadence budgeting and crutch detection, canonical bot identity and enriched social graph snapshots, localhost-only `/?token=<TOKEN>` Web UI routing, perceptual image deduplication, meme caption rendering, two-wave multi-bot coordination, command typo tolerance, crash-loop quarantine, and the bot creation wizard.
 
 ---
 
