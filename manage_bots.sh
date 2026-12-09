@@ -65,7 +65,7 @@ fi
 get_running_pid() {
     local cand_pid=""
     if [ -f "$PID_FILE" ]; then
-        cand_pid="$("$PYTHON_BIN" -c "import json,sys; d=json.load(open('$PID_FILE')); print(d.get('pid',''))" 2>/dev/null || true)"
+        cand_pid="$("$PYTHON_BIN" -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get('pid',''))" "$PID_FILE" 2>/dev/null || true)"
         if [ -n "$cand_pid" ] && kill -0 "$cand_pid" 2>/dev/null; then
             echo "$cand_pid"
             return 0
@@ -78,7 +78,7 @@ get_running_pid() {
             return 0
         fi
     fi
-    cand_pid="$(pgrep -f "orchestrator\.py" 2>/dev/null | head -n 1 || true)"
+    cand_pid="$(pgrep -f "${SCRIPT_DIR}/${ORCHESTRATOR_PATH}" 2>/dev/null | head -n 1 || true)"
     if [ -n "$cand_pid" ] && kill -0 "$cand_pid" 2>/dev/null; then
         echo "$cand_pid"
         return 0
@@ -167,6 +167,7 @@ start_daemon() {
     echo "   • Log File: $LOG_FILE"
     echo "=============================================================================="
 
+    rm -f "$PID_FILE" 2>/dev/null || true
     if command -v setsid >/dev/null 2>&1; then
         nohup setsid "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 0.0.0.0 "$@" >> "$LOG_FILE" 2>&1 < /dev/null &
     else
@@ -228,9 +229,9 @@ stop_daemon() {
         rm -f "$PID_FILE" "$DAEMON_PID_TXT" 2>/dev/null || true
     fi
 
-    # Sweep any remaining stray orchestrator or bot processes
-    pkill -f "orchestrator\.py" 2>/dev/null || true
-    "$PYTHON_BIN" -c "import sys; sys.path.insert(0, '$(dirname "$ORCHESTRATOR_PATH")'); import orchestrator; scripts=orchestrator.discover_bot_launcher_scripts(); orchestrator.kill_orphaned_bot_processes([s for s in scripts])" 2>/dev/null || true
+    # Sweep any remaining stray orchestrator or bot processes from this checkout
+    pkill -f "${SCRIPT_DIR}/${ORCHESTRATOR_PATH}" 2>/dev/null || true
+    "$PYTHON_BIN" -c "import sys; sys.path.insert(0, sys.argv[1]); import orchestrator; scripts=orchestrator.discover_bot_launcher_scripts(); orchestrator.kill_orphaned_bot_processes([s for s in scripts])" "$(dirname "$ORCHESTRATOR_PATH")" 2>/dev/null || true
     echo "✅ All Discord bots and the Orchestrator Web-UI have been shut down cleanly."
 }
 
@@ -258,7 +259,7 @@ case "${1:-}" in
     start|--start|-d|--daemon)
         shift
         start_daemon "$@"
-        exit 0
+        exit $?
         ;;
     stop|--stop|kill|shutdown)
         stop_daemon
@@ -269,7 +270,7 @@ case "${1:-}" in
         stop_daemon
         sleep 1
         start_daemon "$@"
-        exit 0
+        exit $?
         ;;
     status|--status)
         show_status
@@ -291,7 +292,7 @@ esac
 # If custom flags like --autostart or --tunnel were passed directly, launch background daemon with them
 if [ $# -gt 0 ]; then
     start_daemon "$@"
-    exit 0
+    exit $?
 fi
 
 # ------------------------------------------------------------------------------
