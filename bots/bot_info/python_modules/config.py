@@ -52,7 +52,7 @@ OG_IMAGE_REGEX_2 = re.compile(
 # 2. MEMORY TAGS, HEARSAY FILTERING, RELATIONSHIP & IDF RETRIEVAL CONSTANTS
 # ==============================================================================
 LEARN_USER_EXTRACT_REGEX = re.compile(
-    r'(?:!LEARN_USER|\[LEARN_USER)\s*[|:]\s*([^\|\n:—\-]+?)\s*(?:\||:\s+|\s+[\-—]\s+)\s*([^\]\n]+)\]?',
+    r'(?:!LEARN_USER|\[LEARN_USER)\s*[|:]\s*([^\|\n:—]+?)\s*(?:\||:\s+|\s+[\-—]\s+)\s*([^\]\n]+)\]?',
     re.IGNORECASE
 )
 LEARN_USER_STRIP_REGEX = re.compile(

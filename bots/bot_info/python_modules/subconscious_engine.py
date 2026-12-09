@@ -11,7 +11,6 @@ import config
 from config import (
     STOPWORDS,
     CORE_IDENTITY_FACT_REGEX,
-    THIRD_PARTY_REPORT_REGEX,
     LOW_INFORMATION_RETRIEVAL_WORDS,
 )
 from core_system import (
@@ -53,7 +52,12 @@ _FULL_NAME_DECLARATION_REGEX = re.compile(
 )
 _INLINE_FULL_NAME_REGEX = re.compile(
     r"\b(?:real\s+name|full\s+name|first\s+name|named|goes\s+by)\s+(?:is\s+)?"
-    r"([A-Z][a-z]{1,20})\s+([A-Z][a-z]{1,24})\b"
+    r"([A-Z][a-z]{1,20})\s+([A-Z][a-zA-Z'\-]{1,24})\b"
+)
+_LOWERCASE_FULL_NAME_REGEX = re.compile(
+    r"\b(?:real\s+name|full\s+name|legal\s+name)\s+is\s+"
+    r"([a-zA-Z][a-z]{1,20})\s+([a-zA-Z][a-zA-Z'\-]{1,24})\b",
+    re.IGNORECASE,
 )
 
 # Emails, Phone Numbers, SSNs, IPv4/IPv6, Street Addresses, ZIP codes, Financial & Secret Keys
@@ -111,22 +115,7 @@ _NON_SURNAME_CAPITALIZED_WORDS = frozenset({
 })
 
 
-def _passes_luhn_check(digits_str: str) -> bool:
-    """Returns True if a 13-19 digit string satisfies the Luhn credit-card checksum."""
-    digits = [int(ch) for ch in digits_str if ch.isdigit()]
-    if not (13 <= len(digits) <= 19):
-        return False
-    if len(set(digits)) == 1:
-        return True
-    total = 0
-    reverse_digits = digits[::-1]
-    for i, d in enumerate(reverse_digits):
-        if i % 2 == 1:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return (total % 10) == 0
+_NON_SURNAME_CAPITALIZED_WORDS_LOWER = frozenset(w.lower() for w in _NON_SURNAME_CAPITALIZED_WORDS)
 
 
 def sanitize_or_reject_sensitive_pii(raw_fact: str) -> str | None:
@@ -188,11 +177,12 @@ def sanitize_or_reject_sensitive_pii(raw_fact: str) -> str | None:
         def _strip_inline_surname(m: re.Match) -> str:
             first_n = m.group(1).strip()
             second_n = m.group(2).strip()
-            if second_n in _NON_SURNAME_CAPITALIZED_WORDS:
+            if second_n.lower() in _NON_SURNAME_CAPITALIZED_WORDS_LOWER:
                 return m.group(0)
-            return f"First name is {first_n}"
+            return f"First name is {first_n.capitalize()}"
 
         text_body = _INLINE_FULL_NAME_REGEX.sub(_strip_inline_surname, text_body)
+        text_body = _LOWERCASE_FULL_NAME_REGEX.sub(_strip_inline_surname, text_body)
         # Normalize "Real name is <First>" -> "First name is <First>"
         text_body = re.sub(
             r"^(?:real|full|legal)\s+name\s+is\s+([A-Z][a-z]{1,20})$",
@@ -650,6 +640,13 @@ def apply_session_diminishing_returns(
     if raw_delta <= 0 or not speaker_name:
         return raw_delta
     now_val = now_ts if now_ts is not None else time.time()
+    if len(_SESSION_POSITIVE_RAPPORT_LOG) > 500:
+        stale_keys = [
+            k for k, ts_list in _SESSION_POSITIVE_RAPPORT_LOG.items()
+            if not ts_list or (now_val - ts_list[-1]) > SESSION_DAMPING_WINDOW_SECONDS
+        ]
+        for sk in stale_keys:
+            _SESSION_POSITIVE_RAPPORT_LOG.pop(sk, None)
     key = (int(channel_id or 0), speaker_name.strip().lower())
     history = _SESSION_POSITIVE_RAPPORT_LOG.get(key, [])
     history = [ts for ts in history if (now_val - ts) <= SESSION_DAMPING_WINDOW_SECONDS]
@@ -879,7 +876,6 @@ def update_message_reaction_ledger(
     # Apply throttled +2 / -3 Affinity micro-nudge when a human reacts to this bot's message
     if (
         is_add
-        and target_author_holder["changed"]
         and not reactor_is_bot
         and my_bot_name
         and user_profiles_file
@@ -892,6 +888,10 @@ def update_message_reaction_ledger(
             delta = -3
         if delta != 0:
             now_val = time.time()
+            if len(_REACTION_RAPPORT_THROTTLE) > 500:
+                stale_t = [k for k, ts in _REACTION_RAPPORT_THROTTLE.items() if (now_val - ts) >= 300.0]
+                for stk in stale_t:
+                    _REACTION_RAPPORT_THROTTLE.pop(stk, None)
             t_key = (int(channel_id), reactor_name.strip().lower())
             last_t = _REACTION_RAPPORT_THROTTLE.get(t_key, 0.0)
             if (now_val - last_t) >= 45.0:
@@ -984,18 +984,26 @@ def get_and_tick_bot_internal_state(
     """
     if not shared_cache_file or not bot_name:
         return {}
-    ch_key = str(channel_id or 0)
+    ch_id = int(channel_id or 0)
     bot_key = bot_name.strip()
 
     if not tick_ttl:
         data = load_json_file(shared_cache_file, {})
-        return copy.deepcopy(data.get("_bot_internal_state", {}).get(ch_key, {}).get(bot_key, {}))
+        all_st = data.get("_bot_internal_state", {})
+        if not isinstance(all_st, dict):
+            return {}
+        ch_st = all_st.get(ch_id) or all_st.get(str(ch_id)) or {}
+        return copy.deepcopy(ch_st.get(bot_key, {}) if isinstance(ch_st, dict) else {})
 
     state_holder = {"state": {}}
 
     def _mutate(cache: dict) -> dict:
         all_states = cache.setdefault("_bot_internal_state", {})
-        ch_states = all_states.setdefault(ch_key, {})
+        ch_states = all_states.get(ch_id)
+        if not isinstance(ch_states, dict):
+            legacy_ch = all_states.pop(str(ch_id), None)
+            ch_states = legacy_ch if isinstance(legacy_ch, dict) else {}
+            all_states[ch_id] = ch_states
         b_state = ch_states.get(bot_key, {})
         if not isinstance(b_state, dict) or not b_state:
             return cache
@@ -1079,19 +1087,24 @@ def save_bot_thought_subtext(
     clean_t = thought_text.strip()
     if not clean_t:
         return
-    ch_key = str(channel_id or 0)
+    ch_id = int(channel_id or 0)
     bot_key = bot_name.strip()
     now_val = time.time()
 
     def _mutate(cache: dict) -> dict:
         all_states = cache.setdefault("_bot_internal_state", {})
-        ch_states = all_states.setdefault(ch_key, {})
+        ch_states = all_states.get(ch_id)
+        if not isinstance(ch_states, dict):
+            legacy_ch = all_states.pop(str(ch_id), None)
+            ch_states = legacy_ch if isinstance(legacy_ch, dict) else {}
+            all_states[ch_id] = ch_states
         b_state = ch_states.setdefault(bot_key, {})
         b_state["inner_thought"] = clean_t[:220]
         b_state["thought_ttl"] = 2
         b_state["updated_at"] = now_val
 
-        room_st = cache.get("_room_state", {}).get(ch_key, {})
+        room_map = cache.get("_room_state", {})
+        room_st = (room_map.get(ch_id) or room_map.get(str(ch_id)) or {}) if isinstance(room_map, dict) else {}
         if not isinstance(room_st, dict):
             room_st = {}
         xray_log = cache.setdefault("_subconscious_xray_log", [])
@@ -1134,8 +1147,10 @@ def build_subconscious_context_injection(
         return "", []
 
     cache_data = load_json_file(shared_cache_file, {})
-    ch_key = str(channel_id or 0)
-    room_state = cache_data.get("_room_state", {}).get(ch_key, {})
+    ch_id = int(channel_id or 0)
+    ch_key = str(ch_id)
+    room_map = cache_data.get("_room_state", {})
+    room_state = (room_map.get(ch_id) or room_map.get(ch_key) or {}) if isinstance(room_map, dict) else {}
     if not isinstance(room_state, dict):
         room_state = {}
 
@@ -1189,7 +1204,9 @@ def build_subconscious_context_injection(
 
     # 3. Bot Carryover Mood, Subtext & TTL Character Arc (Strictly 5% Flavor Only)
     if bot_name:
-        bot_state = cache_data.get("_bot_internal_state", {}).get(ch_key, {}).get(bot_name.strip(), {})
+        all_b_states = cache_data.get("_bot_internal_state", {})
+        ch_b_states = (all_b_states.get(ch_id) or all_b_states.get(ch_key) or {}) if isinstance(all_b_states, dict) else {}
+        bot_state = ch_b_states.get(bot_name.strip(), {}) if isinstance(ch_b_states, dict) else {}
         if isinstance(bot_state, dict) and bot_state:
             mood_str = str(bot_state.get("mood", "") or "").strip()
             thought_str = str(bot_state.get("inner_thought", "") or "").strip()
@@ -1301,13 +1318,20 @@ async def run_subconscious_cognitive_turn(
       ONLY 1 shared 30B harvest call runs for room state/lore/user facts, while every responding
       bot ticks its own TTL state and saves its `[THOUGHT:]` subtext!
     """
-    ch_key = str(channel_id or 0)
+    ch_id = int(channel_id or 0)
+    ch_key = str(ch_id)
     msg_key = str(trigger_message_id or "")
 
     # 1. Tick this bot's existing TTL state and record any new [THOUGHT:] subtext
     get_and_tick_bot_internal_state(shared_cache_file, channel_id, my_bot_name, tick_ttl=True)
     if bot_thought_text:
         save_bot_thought_subtext(shared_cache_file, channel_id, my_bot_name, bot_thought_text, speaker_name=speaker_name)
+
+    if not api_key or not api_url:
+        if shared_cache_file and not bot_thought_text and bot_reply_text:
+            fb_t = synthesize_fallback_inner_thought(bot_reply_text, speaker_name=speaker_name)
+            save_bot_thought_subtext(shared_cache_file, channel_id, my_bot_name, fb_t, speaker_name=speaker_name)
+        return {"status": "non_leader_skipped", "bot": my_bot_name}
 
     # 2. Claim Single-Leader Lock for this trigger_message_id
     leader_holder = {"is_leader": False}
@@ -1332,7 +1356,7 @@ async def run_subconscious_cognitive_turn(
     else:
         leader_holder["is_leader"] = True
 
-    if not leader_holder["is_leader"] or not api_key or not api_url:
+    if not leader_holder["is_leader"]:
         if shared_cache_file and not bot_thought_text and bot_reply_text:
             fb_t = synthesize_fallback_inner_thought(bot_reply_text, speaker_name=speaker_name)
             save_bot_thought_subtext(shared_cache_file, channel_id, my_bot_name, fb_t, speaker_name=speaker_name)
@@ -1563,7 +1587,10 @@ async def run_subconscious_cognitive_turn(
                 safe_f = sanitize_or_reject_sensitive_pii(f_raw)
                 if not safe_f:
                     continue
-                sal = int(item.get("salience", 68) or 68)
+                try:
+                    sal = int(item.get("salience", 68) or 68)
+                except (ValueError, TypeError):
+                    sal = 68
                 cat = str(item.get("category", "GEN") or "GEN").strip().upper()
                 packed_f = pack_salience_fact(safe_f, salience=sal, category=cat)
                 u_list = profiles.setdefault(canon_u, [])
@@ -1580,7 +1607,7 @@ async def run_subconscious_cognitive_turn(
                     continue
                 try:
                     r_delta = max(-15, min(15, int(r_item.get("delta", 0))))
-                except ValueError:
+                except (ValueError, TypeError):
                     r_delta = 0
                 if r_delta == 0:
                     continue
@@ -1646,9 +1673,10 @@ async def run_subconscious_cognitive_turn(
             r_in = parsed.get("room_state")
             if isinstance(r_in, dict):
                 room_map = cache.setdefault("_room_state", {})
-                cur_room = room_map.get(ch_key, {})
+                cur_room = room_map.get(ch_id)
                 if not isinstance(cur_room, dict):
-                    cur_room = {}
+                    legacy_r = room_map.pop(ch_key, None)
+                    cur_room = legacy_r if isinstance(legacy_r, dict) else {}
 
                 # Tick existing props TTL (5 turns) and merge any new props
                 existing_props = cur_room.get("active_props", [])
@@ -1685,7 +1713,7 @@ async def run_subconscious_cognitive_turn(
                         "hook": open_hook[:120],
                         "ts": now_val,
                     }
-                room_map[ch_key] = cur_room
+                room_map[ch_id] = cur_room
 
             # Bot Internal State (TTL Mood, Inner Thought & Rotating Character Arc Note)
             b_in = parsed.get("bot_state") if isinstance(parsed.get("bot_state"), dict) else {}
@@ -1696,7 +1724,11 @@ async def run_subconscious_cognitive_turn(
             )[:180]
             if my_bot_name:
                 all_b = cache.setdefault("_bot_internal_state", {})
-                ch_b = all_b.setdefault(ch_key, {})
+                ch_b = all_b.get(ch_id)
+                if not isinstance(ch_b, dict):
+                    legacy_b = all_b.pop(ch_key, None)
+                    ch_b = legacy_b if isinstance(legacy_b, dict) else {}
+                    all_b[ch_id] = ch_b
                 b_st = ch_b.setdefault(my_bot_name.strip(), {})
                 mood_val = str(b_in.get("mood", "") or "").strip()
                 if mood_val:
@@ -1717,6 +1749,7 @@ async def run_subconscious_cognitive_turn(
 
             # Episodic Session Chapters
             cnt_map = cache.setdefault("_episodic_msg_counter", {})
+            cur_ep_cnt = int(cnt_map.get(ch_key, 0) or 0) + 1
             ep_in = parsed.get("episodic_chapter")
             if needs_chapter and isinstance(ep_in, dict) and ep_in.get("summary"):
                 ch_map = cache.setdefault("_episodic_chapters", {})
@@ -1732,7 +1765,7 @@ async def run_subconscious_cognitive_turn(
                 ch_map[ch_key] = ch_list[-MAX_EPISODIC_CHAPTERS:]
                 cnt_map[ch_key] = 0
             else:
-                cnt_map[ch_key] = msgs_since_chapter
+                cnt_map[ch_key] = cur_ep_cnt
 
             # Save or enrich latest Subconscious X-Ray telemetry entry for `orchestrator.py` Web-UI
             xray_log = cache.setdefault("_subconscious_xray_log", [])

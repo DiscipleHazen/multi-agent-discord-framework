@@ -14,8 +14,8 @@ from config import (
     PLAYFUL_BANTER_OR_RIVALRY_REGEX, RELATIONSHIP_QUERY_REGEX
 )
 from core_system import (
-    load_json_file, update_json_file, post_with_backoff,
-    is_model_circuit_open, rank_models_by_ewma_latency
+    load_json_file, update_json_file, async_load_json_file, async_update_json_file,
+    post_with_backoff, is_model_circuit_open, rank_models_by_ewma_latency
 )
 from memory_and_context import normalize_tokens, get_user_affinity_score
 
@@ -788,7 +788,7 @@ async def resolve_contextual_followup(
 
     # Check if another bot was explicitly addressed more recently in this channel
     # Supports both single int owner and multi-bot list of owner IDs!
-    cache_meta = load_json_file(shared_image_cache_file, {})
+    cache_meta = await async_load_json_file(shared_image_cache_file, {})
     active_f_map = cache_meta.get("_active_followup_bot", {})
     is_multi_bot_followup_group = False
     if isinstance(active_f_map, dict):
@@ -959,7 +959,7 @@ async def resolve_contextual_followup(
                 claimed_followup = True
             return c
 
-        update_json_file(shared_image_cache_file, {}, _claim_followup_msg)
+        await async_update_json_file(shared_image_cache_file, {}, _claim_followup_msg)
         if not claimed_followup:
             return False, ""
 
@@ -1249,7 +1249,7 @@ async def claim_or_coordinate_turn_wave(
         holder["slot"] = slot_idx
         return cache
 
-    update_json_file(shared_image_cache_file, {}, _claim_slot)
+    await async_update_json_file(shared_image_cache_file, {}, _claim_slot)
     if not holder["allowed"]:
         return False, -1
 
@@ -1261,7 +1261,7 @@ async def claim_or_coordinate_turn_wave(
     deadline = time.monotonic() + max_wave1_wait_sec
     while time.monotonic() < deadline:
         await asyncio.sleep(0.18)
-        snap = load_json_file(shared_image_cache_file, {})
+        snap = await async_load_json_file(shared_image_cache_file, {})
         w_info = snap.get("_active_turn_wave", {}).get(msg_key, {})
         if isinstance(w_info, dict) and w_info.get("wave1_done"):
             break
