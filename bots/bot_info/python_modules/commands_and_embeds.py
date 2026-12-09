@@ -926,14 +926,12 @@ if _HAS_DISCORD_UI:
                 await interaction.response.send_message("🚫 Only Server Administrators can access the Web-UI Control Plane.", ephemeral=True)
                 return
             tok = os.getenv("WEBUI_ADMIN_TOKEN", "").strip()
-            pub_url = os.getenv("WEBUI_PUBLIC_URL", "").strip().rstrip("/")
             local_link = f"http://127.0.0.1:8765/?token={tok}" if tok else "http://127.0.0.1:8765"
-            pub_line = f"\n• **Remote / Tunnel Admin Link:** {pub_url}/?token={tok}" if pub_url else ""
             await interaction.response.send_message(
                 f"🔒 **Private Admin Web-UI Control Plane Access (Do NOT share this link!):**\n"
-                f"• **Local / SSH Port-Forward Link:** {local_link}{pub_line}\n"
+                f"• **Local / SSH Port-Forward Link:** {local_link}\n"
                 f"• **Admin Token:** `{tok or 'Localhost Auto-Auth'}`\n"
-                "*Tip: Use SSH port-forwarding (`ssh -L 8765:127.0.0.1:8765 ...`) or set `WEBUI_PUBLIC_URL` in `.env` if using Tailscale / Cloudflare Tunnel!*",
+                "*Tip: Use SSH port-forwarding (`ssh -L 8765:127.0.0.1:8765 ...`) for remote access.*",
                 ephemeral=True,
             )
 
@@ -1699,12 +1697,10 @@ async def handle_bot_commands(
         w_info = scache_w.get("_webui_control_plane_info", {}) if isinstance(scache_w.get("_webui_control_plane_info"), dict) else {}
         tok = os.getenv("WEBUI_ADMIN_TOKEN", "").strip()
         local_u = w_info.get("local_url", "http://127.0.0.1:8765")
-        pub_u = w_info.get("public_url") or os.getenv("WEBUI_PUBLIC_URL", "").strip().rstrip("/")
         q_sfx = f"/?token={tok}" if tok else ""
         dm_text = (
             f"🔒 **{client.user.display_name} — Admin Web-UI Control Plane Access**\n"
             f"• **Localhost / VS Code SSH Link:** {local_u}{q_sfx}\n"
-            + (f"• **Remote Tunnel Link (`WEBUI_PUBLIC_URL`):** {pub_u}{q_sfx}\n" if pub_u else "")
             + f"• **Admin Access Token (`WEBUI_ADMIN_TOKEN`):** `{tok or 'Not set (Localhost mode)'}`\n"
             "*Keep this link private—anyone with the token can manage bots, memory salience, and channel configs!*"
         )

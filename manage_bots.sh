@@ -9,10 +9,10 @@
 #     + disown) on 127.0.0.1:8765 so you can close your SSH terminal and keep bots
 #     and the Web-UI running 24/7.
 #   - Relaunching ./manage_bots.sh detects the running daemon, prints your live
-#     Localhost / Tunnel Magic Admin Links, and gives you a 1-key menu to
+#     Localhost Magic Admin Link, and gives you a 1-key menu to
 #     Shut Down, Restart, or Tail Logs.
 #   - Also supports direct CLI flags:
-#       ./manage_bots.sh start [--autostart] [--tunnel]
+#       ./manage_bots.sh start [--autostart]
 #       ./manage_bots.sh stop
 #       ./manage_bots.sh restart
 #       ./manage_bots.sh status
@@ -94,7 +94,6 @@ import json, os, sys
 state_file, env_file, pid_file = sys.argv[1], sys.argv[2], sys.argv[3]
 port = 8765
 local_url = f"http://127.0.0.1:{port}"
-pub_url = ""
 
 if os.path.exists(pid_file):
     try:
@@ -113,7 +112,6 @@ if os.path.exists(state_file):
             if isinstance(wi, dict):
                 port = wi.get("port") or port
                 local_url = f"http://127.0.0.1:{port}"
-                pub_url = wi.get("public_url") or ""
     except Exception:
         pass
 
@@ -129,8 +127,6 @@ if os.path.exists(env_file):
 
 sfx = f"/?token={token}" if token else ""
 print(f"   • Localhost / SSH Link:     {local_url}{sfx}")
-if pub_url:
-    print(f"   • Public HTTPS Tunnel Link: {pub_url}{sfx}")
 if token:
     print(f"   • Admin Access Token:       {token}")
 PYEOF
@@ -274,7 +270,7 @@ case "${1:-}" in
         ;;
 esac
 
-# If custom flags like --autostart or --tunnel were passed directly, launch background daemon with them
+# If custom flags like --autostart were passed directly, launch background daemon with them
 if [ $# -gt 0 ]; then
     start_daemon "$@"
     exit $?
@@ -310,18 +306,16 @@ else
     echo "=============================================================================="
     echo "  [1] 🚀 Launch in Background (SSH-Safe Daemon — Standby Mode in Web-UI)"
     echo "  [2] ⚡ Launch in Background + Auto-Start All Bots (--autostart)"
-    echo "  [3] 🌐 Launch in Background + Public Cloudflare HTTPS Tunnel (--tunnel)"
-    echo "  [4] 🖥️  Launch in Foreground (Interactive Terminal Mode)"
-    echo "  [5] 🧪 Run Offline Unit Test Suite (--test)"
-    echo "  [6] 🚪 Exit"
+    echo "  [3] 🖥️  Launch in Foreground (Interactive Terminal Mode)"
+    echo "  [4] 🧪 Run Offline Unit Test Suite (--test)"
+    echo "  [5] 🚪 Exit"
     echo "=============================================================================="
-    read -r -p "Select an option [1-6, default=1]: " choice
+    read -r -p "Select an option [1-5, default=1]: " choice
     case "${choice:-1}" in
         1|"") start_daemon ;;
         2) start_daemon --autostart ;;
-        3) start_daemon --tunnel ;;
-        4) exec "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 127.0.0.1 ;;
-        5) exec "$PYTHON_BIN" "$TEST_SUITE_PATH" ;;
+        3) exec "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 127.0.0.1 ;;
+        4) exec "$PYTHON_BIN" "$TEST_SUITE_PATH" ;;
         *) echo "Exited." ;;
     esac
 fi

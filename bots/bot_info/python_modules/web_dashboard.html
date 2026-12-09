@@ -797,7 +797,7 @@
     <div class="brand">
       <span class="brand-mark"></span><span>MULTI-AGENT CONTROL PLANE</span><span class="brand-sub">v4.1 SRE</span>
       <span id="sseStatus" class="status-pill">LIVE TELEMETRY</span>
-      <div class="theme-switch" title="Switch Dashboard Aesthetic"><button id="themeBtnCyan" class="theme-chip active" onclick="setAestheticTheme('cyan')">OBSIDIAN CYAN</button><button id="themeBtnAmber" class="theme-chip" onclick="setAestheticTheme('amber')">CARBON AMBER</button></div><button id="tunnelBtn" class="btn btn-ghost" onclick="togglePublicTunnel()" title="Start/Stop zero-install public HTTPS tunnel for remote Discord Admins">START PUBLIC TUNNEL</button><button id="copyMagicBtn" class="btn btn-primary" style="display:none;padding:5px 11px;font-size:12px;" onclick="copyPublicMagicLink()">COPY ADMIN LINK</button><button class="btn btn-ghost" onclick="promptAdminToken()">AUTH TOKEN</button>
+      <div class="theme-switch" title="Switch Dashboard Aesthetic"><button id="themeBtnCyan" class="theme-chip active" onclick="setAestheticTheme('cyan')">OBSIDIAN CYAN</button><button id="themeBtnAmber" class="theme-chip" onclick="setAestheticTheme('amber')">CARBON AMBER</button></div><button class="btn btn-ghost" onclick="promptAdminToken()">AUTH TOKEN</button>
     </div>
     <div class="kpi-strip">
       <div class="kpi-box">
@@ -1347,28 +1347,6 @@
     }
 
 
-    let currentMagicTunnelUrl = '';
-
-    async function togglePublicTunnel() {
-      const btn = document.getElementById('tunnelBtn');
-      if (btn) btn.textContent = 'STARTING TUNNEL...';
-      showToast('Starting public HTTPS tunnel...');
-      const r = await apiPost('/api/tunnel/toggle', { action: 'toggle' });
-      if (r && r.public_url) {
-        currentMagicTunnelUrl = r.magic_url || r.public_url;
-        showToast('Public Tunnel Online! Click "COPY ADMIN LINK" or type "@Bot admin webui" in Discord.');
-      } else if (r && r.status === 'OFFLINE') {
-        currentMagicTunnelUrl = '';
-        showToast('Public Tunnel stopped.');
-      }
-    }
-
-    function copyPublicMagicLink() {
-      if (!currentMagicTunnelUrl) return;
-      navigator.clipboard.writeText(currentMagicTunnelUrl);
-      showToast('Copied Magic Admin Link to clipboard!');
-    }
-
     function promptAdminToken(msg) {
       const entered = prompt(
         (msg || '🔒 Enter WEBUI_ADMIN_TOKEN (from bots/bot_info/.env or "@Bot admin webui" in Discord):'),
@@ -1646,23 +1624,6 @@
       const bots = latestState.bots || [];
       const runningCnt = bots.filter(b => b.status === 'RUNNING').length;
       document.getElementById('kpiBots').textContent = `${runningCnt} / ${bots.length}`;
-      const tInfo = latestState.tunnel_info || {};
-      const tBtn = document.getElementById('tunnelBtn');
-      const cBtn = document.getElementById('copyMagicBtn');
-      if (tBtn) {
-        if (tInfo.status === 'ONLINE' && tInfo.public_url) {
-          currentMagicTunnelUrl = tInfo.magic_url || tInfo.public_url;
-          tBtn.textContent = 'TUNNEL: ONLINE (STOP)';
-          tBtn.className = 'btn btn-success';
-          tBtn.style.padding = '5px 11px';
-          tBtn.style.fontSize = '12px';
-          if (cBtn) cBtn.style.display = 'inline-block';
-        } else {
-          tBtn.textContent = 'START PUBLIC TUNNEL';
-          tBtn.className = 'btn btn-ghost';
-          if (cBtn) cBtn.style.display = 'none';
-        }
-      }
       const fin = latestState.finops || {};
       document.getElementById('kpiTokens').textContent = (fin.total_tokens || 0).toLocaleString();
       document.getElementById('kpiCost').textContent = `$${(fin.total_estimated_cost_usd || 0).toFixed(4)}`;

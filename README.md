@@ -19,7 +19,7 @@ Running several AI bots in one server typically leads to practical systems probl
 * **Zero-Framework Web Dashboard (Localhost-Only & Token-Authenticated):** Built using pure Python `asyncio` (HTTP + Server-Sent Events) and vanilla HTML/CSS/JavaScript—requiring no Flask, FastAPI, or frontend build step. Strictly binds to `127.0.0.1` by default (blocking external LAN exposure) and supports `/?token=<TOKEN>` magic-link authentication synced with `bots/bot_info/.env`.
 * **Process Supervision & Crash Quarantine:** Automatically discovers bot scripts, reads per-process RAM and CPU usage directly from the OS (without external dependencies like `psutil`), supports syntax-validated hot-reloading, and automatically quarantines bots stuck in a rapid crash loop so they do not spam the Discord gateway.
 * **Live Cost & Health Telemetry:** Tracks API token consumption, estimates real-time DeepInfra spend per model, monitors response latency and failure rates, and streams live logs to the browser.
-* **Browser-Based Administration & Dark-Mode Social Graph:** Create new bot personas, edit scripts with Python syntax verification before saving, manage `.env` secrets, inspect or pin saved memories, tune per-bot/per-channel settings, and optionally start a token-authenticated HTTPS tunnel for remote admin access. The **Social Graph** tab merges bot identities canonically with live Discord display names, prunes stale/deleted bots from the active roster, renders reciprocal relationships as offset quadratic Bézier curves colored along a continuous `-100` (dark red) → `0` (neutral gray) → `+100` (vibrant green) affinity gradient with pan/zoom controls, and opens a click-to-inspect side panel showing effective affinity, transient friction, familiarity, live 2D bot mood, vibe notes, and stored receipts.
+* **Browser-Based Administration & Dark-Mode Social Graph:** Create new bot personas, edit scripts with Python syntax verification before saving, manage `.env` secrets, inspect or pin saved memories, and tune per-bot/per-channel settings. The **Social Graph** tab merges bot identities canonically with live Discord display names, prunes stale/deleted bots from the active roster, renders reciprocal relationships as offset quadratic Bézier curves colored along a continuous `-100` (dark red) → `0` (neutral gray) → `+100` (vibrant green) affinity gradient with pan/zoom controls, and opens a click-to-inspect side panel showing effective affinity, transient friction, familiarity, live 2D bot mood, vibe notes, and stored receipts.
 
 ### 2. Multi-Process Concurrency & API Reliability (`core_system.py`, `main_bot.py`)
 * **Cross-Process Safe Storage:** Each bot runs in its own OS process. A custom file lock prevents race conditions when bots update shared JSON state. If a process terminates unexpectedly while holding a lock, other processes check the OS process table and clear the stale lock immediately. Writes use temporary files with atomic swaps (`os.replace`) and an in-memory cache to skip redundant disk I/O.
@@ -174,7 +174,7 @@ chmod +x manage_bots.sh
 ```
 
 You can also pass CLI commands directly:
-* `./manage_bots.sh start` *(add `--autostart`, `--hot-reload`, or `--tunnel`)*
+* `./manage_bots.sh start` *(add `--autostart` or `--hot-reload`)*
 * `./manage_bots.sh status` | `logs` | `restart` | `stop` | `fg`
 
 *(WSL Tip: To keep detached background daemons alive after closing all WSL/SSH terminals on Windows, add `instanceIdleTimeout=-1` and `vmIdleTimeout=-1` under `[wsl2]` in your Windows `%UserProfile%\.wslconfig` file, then restart WSL with `wsl --shutdown`.)*
@@ -186,7 +186,7 @@ With your `.venv` activated (or using `manage_bots.bat` on Windows):
 python bots/bot_info/python_modules/orchestrator.py
 ```
 
-*(Optional CLI flags: `--autostart` to launch all bots immediately, `--hot-reload` to restart bots on code changes, or `--tunnel` to spin up a token-protected HTTPS admin link.)*
+*(Optional CLI flags: `--autostart` to launch all bots immediately or `--hot-reload` to restart bots on code changes.)*
 
 Once running, open the localhost magic link printed in the console (default: `http://127.0.0.1:8765/?token=<TOKEN>`):
 1. Open the **API Keys & .env** tab to save `DEEPINFRA_TOKEN`, optional `GIPHY_TOKEN`, and your Discord bot tokens.

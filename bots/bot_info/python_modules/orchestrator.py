@@ -1685,16 +1685,6 @@ def build_control_plane_state_snapshot(
         "per_bot_channel_configs": per_bot_channel_configs,
         "channel_directory": supervisor.build_channel_directory(scache, ch_configs),
         "hot_reload_enabled": bool(supervisor.enable_hot_reload),
-        "tunnel_info": {
-            "status": supervisor.tunnel_manager.status if supervisor.tunnel_manager else "OFFLINE",
-            "provider": supervisor.tunnel_manager.provider if supervisor.tunnel_manager else "stopped",
-            "public_url": supervisor.tunnel_manager.public_url if supervisor.tunnel_manager else os.getenv("WEBUI_PUBLIC_URL", ""),
-            "magic_url": (
-                f"{supervisor.tunnel_manager.public_url}/?token={os.getenv('WEBUI_ADMIN_TOKEN', '')}"
-                if (supervisor.tunnel_manager and supervisor.tunnel_manager.public_url)
-                else ""
-            ),
-        },
         "env_summary": {
             "env_file": supervisor.layout["env_file"],
             "max_history_length": int(read_env_file_dict(supervisor.layout["env_file"]).get("MAX_HISTORY_LENGTH", "200") or 200),
@@ -1710,190 +1700,6 @@ def build_control_plane_state_snapshot(
 # ==============================================================================
 # MANAGED BOT CHILD PROCESS SUPERVISOR & HOT-RELOAD ENGINE
 # ==============================================================================
-class BuiltInPublicTunnelManager:
-    """
-    Zero-Install Remote Admin Tunnel Manager (with Automatic `cloudflared` Provisioning):
-    1. Checks system PATH or `bots/bot_info/python_modules/` for `cloudflared`.
-    2. If not installed yet, automatically downloads the official standalone `cloudflared`
-       binary (~35 MB from Cloudflare's official GitHub release) into `python_modules/`
-       so `https://xxxx.trycloudflare.com` works out-of-the-box with zero SSL errors!
-    3. Falls back to `ssh -R 80:127.0.0.1:<port> nokey@localhost.run` (matching only the
-       top-level `https://<id>.lhr.life` domain, NEVER the nested `.app.lhr.life` subdomain
-       which causes `ERR_SSL_PROTOCOL_ERROR` due to wildcard TLS limits).
-    """
-    def __init__(self, supervisor: "MultiBotSupervisor", local_port: int, shared_cache_file: str, admin_token: str):
-        self.supervisor = supervisor
-        self.local_port = int(local_port)
-        self.shared_cache_file = shared_cache_file
-        self.admin_token = admin_token
-        self.proc: asyncio.subprocess.Process | None = None
-        self.public_url: str = os.getenv("WEBUI_PUBLIC_URL", "").strip().rstrip("/")
-        self.provider: str = "env" if self.public_url else "stopped"
-        self.status: str = "ONLINE" if self.public_url else "OFFLINE"
-
-    def _sync_public_url(self, new_url: str, status: str, provider: str):
-        self.public_url = new_url.strip().rstrip("/")
-        self.status = status
-        self.provider = provider
-        os.environ["WEBUI_PUBLIC_URL"] = self.public_url
-
-        def _upd(c_data):
-            info = c_data.setdefault("_webui_control_plane_info", {})
-            info["public_url"] = self.public_url
-            info["tunnel_status"] = self.status
-            info["tunnel_provider"] = self.provider
-            info["updated_at"] = time.time()
-            return c_data
-
-        try:
-            update_json_file(self.shared_cache_file, {}, _upd)
-        except Exception:
-            pass
-
-    def _resolve_or_download_cloudflared(self) -> str | None:
-        """
-        Finds `cloudflared` on PATH or inside `python_modules/`, or auto-downloads
-        the official standalone binary for Windows (`amd64`) or Linux (`amd64`/`arm64`).
-        """
-        sys_cf = shutil.which("cloudflared")
-        if sys_cf:
-            return sys_cf
-
-        bin_name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
-        local_bin = os.path.join(self.supervisor.data_dir, bin_name)
-        if os.path.exists(local_bin) and os.path.getsize(local_bin) > 5_000_000:
-            if os.name != "nt":
-                try:
-                    os.chmod(local_bin, 0o755)
-                except Exception:
-                    pass
-            return local_bin
-
-        import platform
-        import urllib.request
-        arch = platform.machine().lower()
-        if os.name == "nt":
-            dl_url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
-        elif "aarch64" in arch or "arm64" in arch:
-            dl_url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"
-        else:
-            dl_url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-
-        try:
-            self.supervisor.append_log("Tunnel", f"Auto-downloading standalone cloudflared binary ({bin_name})...", "INFO")
-            tmp_bin = local_bin + ".tmp"
-            with urllib.request.urlopen(dl_url, timeout=30) as resp, open(tmp_bin, "wb") as out_f:
-                shutil.copyfileobj(resp, out_f)
-            if os.path.exists(tmp_bin) and os.path.getsize(tmp_bin) > 5_000_000:
-                if os.name != "nt":
-                    os.chmod(tmp_bin, 0o755)
-                os.replace(tmp_bin, local_bin)
-                self.supervisor.append_log("Tunnel", "Downloaded cloudflared binary successfully!", "INFO")
-                return local_bin
-        except Exception as e:
-            self.supervisor.append_log("Tunnel", f"Cloudflared auto-download skipped ({e}); falling back to SSH.", "WARN")
-        return None
-
-    async def start_tunnel(self) -> tuple[bool, str]:
-        if self.proc and self.proc.returncode is None and self.public_url:
-            return True, self.public_url
-
-        await self.stop_tunnel()
-        self._sync_public_url("", "STARTING", "auto")
-
-        cf_bin = await asyncio.to_thread(self._resolve_or_download_cloudflared)
-        has_ssh = shutil.which("ssh") is not None
-
-        if cf_bin:
-            cmd = [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.local_port}"]
-            prov = "cloudflared"
-        elif has_ssh:
-            cmd = [
-                "ssh",
-                "-o", "StrictHostKeyChecking=no",
-                "-o", "ServerAliveInterval=30",
-                "-o", "ExitOnForwardFailure=yes",
-                "-R", f"80:127.0.0.1:{self.local_port}",
-                "nokey@localhost.run",
-            ]
-            prov = "ssh (localhost.run)"
-        else:
-            self._sync_public_url("", "OFFLINE", "none")
-            return False, "Neither 'cloudflared' nor 'ssh' is available."
-
-        try:
-            self.proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            self.supervisor.append_log("Tunnel", f"Starting public HTTPS tunnel via {prov}...", "INFO")
-            asyncio.create_task(self._watch_tunnel_output(self.proc, prov))
-            for _ in range(40):
-                await asyncio.sleep(0.25)
-                if self.public_url:
-                    return True, self.public_url
-                if self.proc.returncode is not None:
-                    break
-            return bool(self.public_url), (self.public_url or "Tunnel started — waiting for URL assignment in logs...")
-        except Exception as e:
-            self._sync_public_url("", "OFFLINE", "error")
-            return False, str(e)
-
-    async def _watch_tunnel_output(self, proc: asyncio.subprocess.Process, prov: str):
-        # Strictly match ONLY single-level subdomains (`https://<id>.trycloudflare.com` or `https://<id>.lhr.life`)
-        # so nested `.app.lhr.life` strings never trigger `ERR_SSL_PROTOCOL_ERROR`!
-        cf_url_regex = re.compile(r"https://[a-zA-Z0-9\-]+\.trycloudflare\.com\b")
-        lhr_url_regex = re.compile(r"https://([a-zA-Z0-9\-]+)(?:\.[a-zA-Z0-9\-]+)*\.lhr\.life\b")
-        if not proc.stdout:
-            return
-        try:
-            while True:
-                line_b = await proc.stdout.readline()
-                if not line_b:
-                    break
-                line_s = line_b.decode("utf-8", errors="ignore").strip()
-                if not line_s:
-                    continue
-                found_url = ""
-                m_cf = cf_url_regex.search(line_s)
-                if m_cf:
-                    found_url = m_cf.group(0).rstrip("/")
-                else:
-                    m_lhr = lhr_url_regex.search(line_s)
-                    if m_lhr:
-                        sub_id = m_lhr.group(1)
-                        if sub_id not in ("admin", "docs", "app"):
-                            # Always normalize `*.app.lhr.life` -> `https://<id>.lhr.life` (valid wildcard TLS cert!)
-                            found_url = f"https://{sub_id}.lhr.life"
-
-                if found_url and found_url != self.public_url:
-                    self._sync_public_url(found_url, "ONLINE", prov)
-                    magic = f"{found_url}/?token={self.admin_token}" if self.admin_token else found_url
-                    self.supervisor.append_log("Tunnel", f"PUBLIC ADMIN MAGIC LINK ACTIVE: {magic}", "INFO")
-                    print(f"\n🌐 [PUBLIC ADMIN TUNNEL ONLINE] Magic Link: {magic}\n")
-        except Exception:
-            pass
-        finally:
-            if self.proc is proc:
-                self._sync_public_url("", "OFFLINE", "stopped")
-                self.supervisor.append_log("Tunnel", "Public HTTPS tunnel closed.", "WARN")
-
-    async def stop_tunnel(self):
-        proc = self.proc
-        self.proc = None
-        if proc and proc.returncode is None:
-            try:
-                proc.terminate()
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        self._sync_public_url("", "OFFLINE", "stopped")
-
-
 class ManagedBotProcess:
     def __init__(self, script_path: str):
         self.script_path = os.path.abspath(script_path)
@@ -1931,7 +1737,6 @@ class MultiBotSupervisor:
         self.watched_mtimes: dict[str, int] = {}
         self.watched_hashes: dict[str, str] = {}
         self.last_hot_reload_ts: float = 0.0
-        self.tunnel_manager: BuiltInPublicTunnelManager | None = None
         self.running = True
         self._snapshot_watched_files()
 
@@ -2459,14 +2264,10 @@ async def start_webui_http_server(
             query_params = parse_qs(parsed_url.query)
 
             # Enforce Admin Token Authentication on all /api/* routes
-            tunnel_active = bool(
-                supervisor.tunnel_manager
-                and supervisor.tunnel_manager.status in ("ONLINE", "STARTING")
-            )
             if path.startswith("/api/"):
                 if not is_webui_request_authorized(
                     peer_ip, headers, query_params, admin_token,
-                    tunnel_active=tunnel_active, method=method,
+                    tunnel_active=False, method=method,
                 ):
                     _send_json(401, {"ok": False, "error": "Unauthorized: Valid WEBUI_ADMIN_TOKEN required."})
                     await writer.drain()
@@ -2809,23 +2610,6 @@ async def start_webui_http_server(
                         await supervisor.stop_bot(k_name, manual=True)
                     return
 
-                elif path == "/api/tunnel/toggle":
-                    action = str(req_json.get("action", "toggle")).strip().lower()
-                    tm = supervisor.tunnel_manager
-                    if not tm:
-                        _send_json(400, {"ok": False, "error": "Tunnel manager not initialized"})
-                    else:
-                        if action == "stop" or (action == "toggle" and tm.status == "ONLINE"):
-                            await tm.stop_tunnel()
-                            _send_json(200, {"ok": True, "status": "OFFLINE", "public_url": ""})
-                        else:
-                            ok_t, url_or_err = await tm.start_tunnel()
-                            if ok_t:
-                                magic_u = f"{url_or_err}/?token={tm.admin_token}" if tm.admin_token else url_or_err
-                                _send_json(200, {"ok": True, "status": tm.status, "public_url": url_or_err, "magic_url": magic_u})
-                            else:
-                                _send_json(400, {"ok": False, "error": url_or_err})
-
                 elif path == "/api/director/inject":
                     # Upgrade #13 — Director Mode Stage Prompt & World Event Injector
                     ch_id_str = str(req_json.get("channel_id", "0")).strip() or "0"
@@ -2889,7 +2673,6 @@ async def async_main():
     parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=int(os.getenv("ORCHESTRATOR_PORT", "0")), help="Preferred Web-UI port (default: auto 8765..8799)")
     parser.add_argument("--autostart", action="store_true", help="Automatically start all bots on launch (default: False — start via Web-UI)")
-    parser.add_argument("--tunnel", action="store_true", help="Automatically start a public HTTPS tunnel (via built-in ssh localhost.run or cloudflared)")
     parser.add_argument("--no-webui", action="store_true", help="Disable the local Web-UI HTTP/SSE server")
     parser.add_argument("--hot-reload", action="store_true", help="Enable automatic file-watcher hot-reloading on startup (can also be toggled in Web-UI)")
     parser.add_argument("--no-hot-reload", action="store_true", help="Disable AST rolling hot-reload watcher (default)")
@@ -2952,21 +2735,9 @@ async def async_main():
         print("=" * 78)
         print(f"🚀 DISCORD MULTI-AGENT CONTROL PLANE ONLINE: {local_url}/?token={admin_token}")
         print(f"   • Admin Access Token:     {admin_token}")
-        if public_url:
-            print(f"   • Public Tunnel Magic Link: {public_url}/?token={admin_token}")
         print(f"   • Discord Admin Command:  Type '@BotName admin webui' in Discord for a 1-click link!")
         print(f"   • Supervised Bots:        {', '.join(supervisor.bots.keys()) or 'None discovered yet'}")
         print("=" * 78)
-
-    if not args.no_webui:
-        supervisor.tunnel_manager = BuiltInPublicTunnelManager(
-            supervisor=supervisor,
-            local_port=bound_port,
-            shared_cache_file=shared_cache_file,
-            admin_token=admin_token,
-        )
-        if args.tunnel:
-            await supervisor.tunnel_manager.start_tunnel()
 
     # Sweep and terminate any detached ghost bot processes left over from prior sessions
     all_script_names = [os.path.basename(mb.script_path) for mb in supervisor.bots.values()]
@@ -3027,8 +2798,6 @@ async def async_main():
         pass
     finally:
         supervisor.running = False
-        if supervisor.tunnel_manager:
-            await supervisor.tunnel_manager.stop_tunnel()
         for b_name in list(supervisor.bots.keys()):
             await supervisor.stop_bot(b_name, manual=True)
         if web_server:
