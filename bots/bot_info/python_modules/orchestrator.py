@@ -3,6 +3,7 @@ import re
 import ast
 import sys
 import json
+import math
 import time
 import glob
 import socket
@@ -29,6 +30,9 @@ from subconscious_engine import (
     pack_salience_fact,
     unpack_salience_fact,
     compute_ebbinghaus_retention,
+    ou_decay_mood,
+    describe_circumplex_mood,
+    get_bot_mood_baseline,
 )
 from memory_and_context import (
     _extract_base_username,
@@ -1412,12 +1416,51 @@ def build_control_plane_state_snapshot(
         supervisor.bots, active_bots_reg
     )
 
+    now_snap_ts = time.time()
+    all_bot_states = scache.get("_bot_internal_state", {}) if isinstance(scache.get("_bot_internal_state"), dict) else {}
+
+    def _resolve_bot_live_mood(b_disp: str, b_cid: str) -> dict:
+        mu_v, mu_a = get_bot_mood_baseline(b_disp or b_cid)
+        best_st = None
+        best_ts = -1.0
+        for ch_map in all_bot_states.values():
+            if not isinstance(ch_map, dict):
+                continue
+            for k_name, st in ch_map.items():
+                if not isinstance(st, dict):
+                    continue
+                if resolve_canonical_bot_id(k_name, alias_to_canon_bot) == b_cid or k_name.strip().lower() == (b_disp or "").strip().lower():
+                    ts_val = float(st.get("mood_ts") or st.get("updated_at") or 0.0)
+                    if ts_val >= best_ts:
+                        best_ts = ts_val
+                        best_st = st
+        if best_st:
+            v_p = float(best_st.get("valence", mu_v))
+            a_p = float(best_st.get("arousal", mu_a))
+            m_ts = float(best_st.get("mood_ts", now_snap_ts) or now_snap_ts)
+            v_now, a_now = ou_decay_mood(v_p, a_p, max(0.0, now_snap_ts - m_ts), mu_v=mu_v, mu_a=mu_a)
+        else:
+            v_now, a_now = round(mu_v, 4), round(mu_a, 4)
+        return {
+            "valence": v_now,
+            "arousal": a_now,
+            "label": describe_circumplex_mood(v_now, a_now),
+        }
+
     nodes_map: dict[str, dict] = {}
     bot_key_to_disp: dict[str, str] = {}
     for c_id, info in canonical_bots.items():
         disp = info["display_name"]
         bot_key_to_disp[c_id] = disp
-        nodes_map[c_id] = {"id": c_id, "label": disp, "type": "bot", "affinity_avg": 0}
+        nodes_map[c_id] = {
+            "id": c_id,
+            "display_name": disp,
+            "label": disp,
+            "type": "bot",
+            "connections": 0,
+            "mood": _resolve_bot_live_mood(disp, c_id),
+            "affinity_avg": 0,
+        }
 
     def _match_bot_source(b_key: str) -> tuple[dict, str]:
         """Finds the matching `<bot>_user_profiles.json` dict and persona prompt for canonical `b_key`."""
@@ -1485,18 +1528,40 @@ def build_control_plane_state_snapshot(
             sc, tr, cat, _ = _extract_saved_rapport_state_full(
                 facts_list, persona_prompt=src_bio_prompt, target_name=disp_label
             )
-            if sc == 0 and not facts_list and not cat:
+            rel_meta_root = src_uprof_dict.get("_rel_meta", {}) if isinstance(src_uprof_dict.get("_rel_meta"), dict) else {}
+            u_meta = rel_meta_root.get(target_user) or rel_meta_root.get(disp_label) or rel_meta_root.get(t_key) or {}
+            if not isinstance(u_meta, dict):
+                u_meta = {}
+            base_aff = int(u_meta.get("affinity", sc) if u_meta.get("affinity") is not None else sc)
+            raw_fric = float(u_meta.get("friction", 0.0) or 0.0)
+            meta_ts = float(u_meta.get("updated_ts", now_snap_ts) or now_snap_ts)
+            fric_decayed = round(raw_fric * math.exp(-max(0.0, now_snap_ts - meta_ts) / 7200.0), 2)
+            eff_aff = max(-100, min(100, int(round(base_aff + fric_decayed))))
+            familiarity = round(max(0.0, min(100.0, float(u_meta.get("familiarity", min(100.0, len(facts_list) * 8.0)) or 0.0))), 1)
+            vibe_note = str(u_meta.get("vibe_note", "") or "").strip()
+            raw_receipts = u_meta.get("receipts", [])
+            clean_receipts: list[str] = []
+            if isinstance(raw_receipts, list):
+                for r_it in raw_receipts:
+                    if isinstance(r_it, dict) and r_it.get("text"):
+                        clean_receipts.append(str(r_it["text"]).strip())
+                    elif isinstance(r_it, str) and r_it.strip():
+                        clean_receipts.append(r_it.strip())
+
+            if sc == 0 and eff_aff == 0 and not facts_list and not cat and not vibe_note and not clean_receipts:
                 continue
             seen_edge_pairs.add((src_b_key, t_key))
-            tier = _get_disposition_tier_label(sc)
-            arch = _derive_relationship_archetype(sc, tr, is_fellow_bot=is_bot_target, had_past_friction=(sc < 0))
+            tier = _get_disposition_tier_label(eff_aff)
+            arch = _derive_relationship_archetype(eff_aff, tr, is_fellow_bot=is_bot_target, had_past_friction=(eff_aff < 0))
             nodes_map.setdefault(
                 t_key,
                 {
                     "id": t_key,
+                    "display_name": disp_label,
                     "label": disp_label,
                     "type": "bot" if is_bot_target else "human",
-                    "affinity": sc,
+                    "connections": 0,
+                    "affinity": eff_aff,
                     "tier": tier,
                     "archetype": arch,
                     "trend": tr,
@@ -1504,18 +1569,38 @@ def build_control_plane_state_snapshot(
                 },
             )
             if not is_bot_target:
-                nodes_map[t_key].update({"affinity": sc, "tier": tier, "archetype": arch, "trend": tr, "catalyst": cat})
+                nodes_map[t_key].update({
+                    "display_name": disp_label,
+                    "label": disp_label,
+                    "affinity": eff_aff,
+                    "tier": tier,
+                    "archetype": arch,
+                    "trend": tr,
+                    "catalyst": cat,
+                })
             edges.append({
                 "source": src_b_key,
                 "target": t_key,
                 "source_label": src_b_disp,
                 "target_label": disp_label,
-                "weight": sc,
+                "affinity": base_aff,
+                "effective_affinity": eff_aff,
+                "weight": eff_aff,
+                "friction": fric_decayed,
+                "familiarity": familiarity,
                 "tier": tier,
                 "archetype": arch,
                 "trend": tr,
                 "catalyst": cat,
+                "vibe_note": vibe_note,
+                "receipts": clean_receipts,
             })
+
+    for ed in edges:
+        if ed["source"] in nodes_map:
+            nodes_map[ed["source"]]["connections"] = nodes_map[ed["source"]].get("connections", 0) + 1
+        if ed["target"] in nodes_map and ed["target"] != ed["source"]:
+            nodes_map[ed["target"]]["connections"] = nodes_map[ed["target"]].get("connections", 0) + 1
 
     # 2. Memory Salience & Ebbinghaus Decay CRUD Table (#11)
     now_ts = time.time()

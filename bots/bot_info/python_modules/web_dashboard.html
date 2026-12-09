@@ -438,15 +438,137 @@
       gap: 14px;
       align-items: end;
     }
+    .social-workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 1024px) {
+      .social-workspace { grid-template-columns: 1fr; }
+    }
+    .social-canvas-wrap {
+      position: relative;
+      width: 100%;
+      height: clamp(500px, 60vh, 720px);
+      background: radial-gradient(circle at 50% 45%, #111827 0%, #070b12 100%);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
     #socialCanvas {
       width: 100%;
-      height: clamp(460px, 54vh, 680px);
-      background: radial-gradient(circle at center, #111927 0%, #06080d 100%);
-      border: 1px solid var(--border);
-      border-radius: 8px;
+      height: 100%;
+      display: block;
       cursor: grab;
     }
     #socialCanvas:active { cursor: grabbing; }
+    .social-toolbar {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      gap: 6px;
+      z-index: 5;
+    }
+    .social-toolbar button {
+      background: rgba(15, 23, 42, 0.88);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      color: #e2e8f0;
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      backdrop-filter: blur(6px);
+    }
+    .social-toolbar button:hover { border-color: var(--accent); color: #fff; }
+    .social-legend {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      background: rgba(11, 16, 27, 0.86);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 8px;
+      padding: 8px 11px;
+      font-size: 11px;
+      color: #cbd5e1;
+      backdrop-filter: blur(6px);
+      pointer-events: none;
+      z-index: 4;
+    }
+    .social-legend-bar {
+      width: 185px;
+      height: 7px;
+      border-radius: 999px;
+      margin: 4px 0;
+      background: linear-gradient(90deg, #991B1B 0%, #6B7280 50%, #22C55E 82%, #4ADE80 100%);
+    }
+    .social-legend-labels {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      color: #94a3b8;
+    }
+    #socialEdgeTooltip {
+      position: absolute;
+      display: none;
+      pointer-events: none;
+      z-index: 8;
+      background: rgba(15, 23, 42, 0.95);
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 12px;
+      color: #f8fafc;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      white-space: nowrap;
+    }
+    .inspector-scroll { max-height: clamp(460px, 56vh, 660px); overflow-y: auto; padding-right: 4px; }
+    .rel-card {
+      background: #0f172a;
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .rel-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .aff-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #fff;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.4);
+    }
+    .fam-track {
+      width: 100%;
+      height: 5px;
+      background: #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 5px 0 6px;
+    }
+    .fam-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #818cf8); border-radius: 999px; }
+    .receipt-list {
+      margin: 6px 0 0;
+      padding-left: 16px;
+      font-size: 11.5px;
+      color: #fca5a5;
+    }
+    .mood-pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      background: rgba(99, 102, 241, 0.16);
+      border: 1px solid rgba(129, 140, 248, 0.35);
+      color: #c7d2fe;
+      margin-top: 4px;
+    }
     .log-box {
       background: var(--bg-input);
       border: 1px solid var(--border);
@@ -751,30 +873,42 @@
       </div>
     </section>
 
-    <!-- TAB 2: FORCE-DIRECTED SOCIAL GRAPH (#9) -->
+    <!-- TAB 2: FORCE-DIRECTED SOCIAL GRAPH -->
     <section id="tab-social" class="tab-pane">
-      <div class="grid-2">
-        <div class="panel">
-          <div class="panel-title">
-            <span>Force-Directed Signed Social Graph</span>
-            <span style="font-size:11.5px;color:var(--text-muted);">Drag nodes • Emerald = Inner Circle (≥+45) • Sky = Ally • Crimson/Amber = Rival/Foil</span>
+      <div class="social-workspace">
+        <div class="panel" style="padding:14px;">
+          <div class="panel-title" style="margin-bottom:10px;">
+            <span>Server Social Graph</span>
+            <span style="font-size:11.5px;color:var(--text-muted);">Click node to inspect • Drag to move • Scroll to zoom • Drag canvas to pan</span>
           </div>
-          <canvas id="socialCanvas" width="900" height="470"></canvas>
+          <div class="social-canvas-wrap" id="socialCanvasWrap">
+            <canvas id="socialCanvas"></canvas>
+            <div class="social-toolbar">
+              <button type="button" onclick="zoomSocialGraph(1.2)" title="Zoom In">+</button>
+              <button type="button" onclick="zoomSocialGraph(0.83)" title="Zoom Out">−</button>
+              <button type="button" onclick="resetSocialView()">Reset View</button>
+            </div>
+            <div class="social-legend">
+              <div style="font-weight:600;color:#e2e8f0;">Effective Affinity</div>
+              <div class="social-legend-bar"></div>
+              <div class="social-legend-labels">
+                <span>-100 Hostile</span>
+                <span>0 Neutral</span>
+                <span>+100 Inner Circle</span>
+              </div>
+            </div>
+            <div id="socialEdgeTooltip"></div>
+          </div>
         </div>
-        <div class="panel">
-          <div class="panel-title"><span>Selected Node Dossier & Balance Inspector</span></div>
-          <div id="nodeInspectorBox" style="color:var(--text-muted);padding:8px 0;">
-            Click any human or bot node on the physics canvas to inspect their live Affinity standing, Disposition Tier, Archetype, and Catalyst.
+        <div class="panel" style="padding:14px;">
+          <div class="panel-title" style="margin-bottom:10px;">
+            <span>Relationship Inspector</span>
+            <span id="inspectorSelectionBadge" style="font-size:11.5px;color:var(--text-muted);">No node selected</span>
           </div>
-          <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;" />
-          <div class="panel-title"><span>Signed Relationship Edges</span></div>
-          <div style="max-height:310px;overflow-y:auto;">
-            <table>
-              <thead>
-                <tr><th>Source ➔ Target</th><th>Affinity</th><th>Tier / Archetype</th><th>Catalyst</th></tr>
-              </thead>
-              <tbody id="edgesTableBody"></tbody>
-            </table>
+          <div id="nodeInspectorBox" class="inspector-scroll">
+            <div style="color:var(--text-muted);padding:12px 4px;line-height:1.55;">
+              Click any <strong>Bot</strong> or <strong>Human</strong> node to highlight its connections and inspect affinity scores, transient friction, familiarity, vibe notes, and stored receipts.
+            </div>
           </div>
         </div>
       </div>
@@ -1190,7 +1324,10 @@
       document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
       if (btnEl) btnEl.classList.add('active');
       document.getElementById('tab-' + tabId).classList.add('active');
-      if (tabId === 'social') scheduleSocialPhysics();
+      if (tabId === 'social') {
+        if (typeof resizeSocialCanvas === 'function') resizeSocialCanvas();
+        scheduleSocialPhysics();
+      }
     }
 
     // Extract magic-link ?token=... from URL on load and persist in localStorage
@@ -1833,63 +1970,225 @@
     }
 
     // =========================================================================
-    // UPGRADE #9: FRUCHTERMAN-REINGOLD FORCE-DIRECTED SOCIAL GRAPH ENGINE
+    // PART 2: MODERN DARK-MODE SOCIAL GRAPH ENGINE & RELATIONSHIP INSPECTOR
     // =========================================================================
     const graphNodes = new Map();
     let graphEdges = [];
+    let reciprocalEdgeSet = new Set();
     let draggedNode = null;
+    let selectedNodeId = null;
+    let hoveredEdge = null;
+    let isPanningCanvas = false;
+    let panStartX = 0, panStartY = 0;
+    let pointerDownWorld = null;
+    let didDragPointer = false;
+    let viewPanX = 0, viewPanY = 0, viewZoom = 1.0;
+    let canvasCssW = 900, canvasCssH = 540;
+
+    function affinityToRgb(score) {
+      const s = Math.max(-100, Math.min(100, Number(score) || 0));
+      if (s < 0) {
+        const t = (s + 100) / 100;
+        return [Math.round(153 + (107 - 153) * t), Math.round(27 + (114 - 27) * t), Math.round(27 + (128 - 27) * t)];
+      }
+      const t = s / 100;
+      if (t <= 0.65) {
+        const k = t / 0.65;
+        return [Math.round(107 + (34 - 107) * k), Math.round(114 + (197 - 114) * k), Math.round(128 + (94 - 128) * k)];
+      }
+      const k = (t - 0.65) / 0.35;
+      return [Math.round(34 + (74 - 34) * k), Math.round(197 + (222 - 197) * k), Math.round(94 + (128 - 94) * k)];
+    }
+    function affinityToColor(score) { const [r, g, b] = affinityToRgb(score); return `rgb(${r}, ${g}, ${b})`; }
+    function affinityToRgba(score, alpha) { const [r, g, b] = affinityToRgb(score); return `rgba(${r}, ${g}, ${b}, ${alpha})`; }
+
+    function resizeSocialCanvas() {
+      const wrap = document.getElementById('socialCanvasWrap');
+      const canvas = document.getElementById('socialCanvas');
+      if (!wrap || !canvas) return;
+      const rect = wrap.getBoundingClientRect();
+      if (rect.width < 40 || rect.height < 40) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvasCssW = rect.width;
+      canvasCssH = rect.height;
+      const targetW = Math.round(canvasCssW * dpr);
+      const targetH = Math.round(canvasCssH * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+    }
+    window.addEventListener('resize', resizeSocialCanvas);
+
+    function screenToWorld(clientX, clientY) {
+      const canvas = document.getElementById('socialCanvas');
+      const rect = canvas.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      return { x: (sx - viewPanX) / viewZoom, y: (sy - viewPanY) / viewZoom, sx, sy };
+    }
+
+    function zoomSocialGraph(factor) {
+      const cx = canvasCssW / 2, cy = canvasCssH / 2;
+      const nextZoom = Math.max(0.35, Math.min(3.0, viewZoom * factor));
+      const scale = nextZoom / viewZoom;
+      viewPanX = cx - (cx - viewPanX) * scale;
+      viewPanY = cy - (cy - viewPanY) * scale;
+      viewZoom = nextZoom;
+    }
+
+    function resetSocialView() { viewZoom = 1.0; viewPanX = 0; viewPanY = 0; }
 
     function syncSocialGraphData(sg) {
       const incomingNodes = sg.nodes || [];
       graphEdges = sg.edges || [];
-      const canvas = document.getElementById('socialCanvas');
-      const cx = canvas.width / 2, cy = canvas.height / 2;
+      const edgeKeys = new Set(graphEdges.map(e => `${e.source}->${e.target}`));
+      reciprocalEdgeSet = new Set();
+      graphEdges.forEach(e => { if (edgeKeys.has(`${e.target}->${e.source}`)) reciprocalEdgeSet.add(`${e.source}->${e.target}`); });
 
+      resizeSocialCanvas();
+      const cx = canvasCssW / 2, cy = canvasCssH / 2;
+      const incomingIds = new Set(incomingNodes.map(n => n.id));
+      for (const oldId of Array.from(graphNodes.keys())) {
+        if (!incomingIds.has(oldId)) {
+          graphNodes.delete(oldId);
+          if (selectedNodeId === oldId) selectedNodeId = null;
+        }
+      }
       incomingNodes.forEach((n, idx) => {
         const existing = graphNodes.get(n.id);
         if (existing) {
-          Object.assign(existing, n);
+          const { x, y, vx, vy } = existing;
+          Object.assign(existing, n, { x, y, vx, vy });
         } else {
           const angle = (2 * Math.PI * idx) / Math.max(1, incomingNodes.length);
+          const radius = Math.min(canvasCssW, canvasCssH) * 0.28;
           graphNodes.set(n.id, {
             ...n,
-            x: cx + Math.cos(angle) * 140 + (Math.random() - 0.5) * 20,
-            y: cy + Math.sin(angle) * 140 + (Math.random() - 0.5) * 20,
-            vx: 0, vy: 0
+            x: cx + Math.cos(angle) * radius + (Math.random() - 0.5) * 18,
+            y: cy + Math.sin(angle) * radius + (Math.random() - 0.5) * 18,
+            vx: 0, vy: 0,
           });
         }
       });
+      if (selectedNodeId && graphNodes.has(selectedNodeId)) renderNodeInspector(selectedNodeId);
+      else if (!selectedNodeId) renderEmptyInspector();
+    }
 
-      const eBody = document.getElementById('edgesTableBody');
-      eBody.innerHTML = graphEdges.length ? graphEdges.map(e => {
-        const sign = e.weight > 0 ? `+${e.weight}` : e.weight;
-        const col = e.weight >= 45 ? 'var(--emerald)' : (e.weight >= 15 ? 'var(--sky)' : (e.weight <= -10 ? 'var(--crimson)' : 'var(--text-muted)'));
+    function renderEmptyInspector() {
+      const badge = document.getElementById('inspectorSelectionBadge');
+      const box = document.getElementById('nodeInspectorBox');
+      if (badge) badge.textContent = 'No node selected';
+      if (box && !box.dataset.hasEmpty) {
+        box.dataset.hasEmpty = '1';
+        box.innerHTML = `<div style="color:var(--text-muted);padding:12px 4px;line-height:1.55;">Click any <strong>Bot</strong> or <strong>Human</strong> node to highlight its connections and inspect affinity scores, transient friction, familiarity, vibe notes, and stored receipts.</div>`;
+      }
+    }
+
+    function renderNodeInspector(nodeId) {
+      const node = graphNodes.get(nodeId);
+      if (!node) return renderEmptyInspector();
+      const box = document.getElementById('nodeInspectorBox');
+      const badge = document.getElementById('inspectorSelectionBadge');
+      if (!box) return;
+      delete box.dataset.hasEmpty;
+
+      const dispName = node.display_name || node.label || node.id;
+      const connectedEdges = graphEdges
+        .filter(e => e.source === nodeId || e.target === nodeId)
+        .sort((a, b) => (b.effective_affinity ?? b.weight ?? 0) - (a.effective_affinity ?? a.weight ?? 0));
+      if (badge) badge.textContent = `${connectedEdges.length} connection${connectedEdges.length === 1 ? '' : 's'}`;
+
+      const moodHtml = (node.type === 'bot' && node.mood)
+        ? `<div class="mood-pill">Mood: ${escapeHtml(node.mood.label || 'steady')} (v=${Number(node.mood.valence || 0).toFixed(2)}, a=${Number(node.mood.arousal || 0).toFixed(2)})</div>`
+        : '';
+      const typeBadge = node.type === 'bot'
+        ? `<span style="background:rgba(99,102,241,0.2);color:#a5b4fc;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;">BOT</span>`
+        : `<span style="background:rgba(20,184,166,0.18);color:#5eead4;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;">HUMAN</span>`;
+
+      const cardsHtml = connectedEdges.length ? connectedEdges.map(e => {
+        const isOut = e.source === nodeId;
+        const otherId = isOut ? e.target : e.source;
+        const otherNode = graphNodes.get(otherId);
+        const otherName = (otherNode && (otherNode.display_name || otherNode.label)) || (isOut ? e.target_label : e.source_label) || otherId;
+        const eff = Number(e.effective_affinity ?? e.weight ?? 0);
+        const fric = Number(e.friction ?? 0);
+        const fam = Math.max(0, Math.min(100, Number(e.familiarity ?? 0)));
+        const pillColor = affinityToColor(eff);
+        const signStr = eff > 0 ? `+${eff}` : `${eff}`;
+        const fricBadge = Math.abs(fric) >= 0.5
+          ? `<span style="font-size:11px;color:${fric < 0 ? '#fca5a5' : '#86efac'};margin-left:4px;">(${fric > 0 ? '+' : ''}${fric.toFixed(1)} heat)</span>`
+          : '';
+        const vibeTxt = e.vibe_note || e.catalyst || '';
+        const recs = Array.isArray(e.receipts) ? e.receipts : [];
+        const recHtml = recs.length ? `<ul class="receipt-list">${recs.map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>` : '';
         return `
-          <tr>
-            <td><strong>${escapeHtml(e.source)}</strong> ➔ <strong>${escapeHtml(e.target)}</strong></td>
-            <td style="color:${col};font-weight:700;">${escapeHtml(sign)}/100</td>
-            <td>${escapeHtml(e.tier || '')}<br/><span style="font-size:11px;color:var(--text-muted);">${escapeHtml(e.archetype || '')}</span></td>
-            <td style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(e.catalyst || '—')}</td>
-          </tr>
-        `;
-      }).join('') : `<tr><td colspan="4" style="color:var(--text-muted);">No relationship edges logged yet.</td></tr>`;
+          <div class="rel-card">
+            <div class="rel-card-head">
+              <div style="font-weight:700;color:#f1f5f9;">${isOut ? '➔' : '⬅'} ${escapeHtml(otherName)}</div>
+              <div><span class="aff-pill" style="background:${pillColor};">${escapeHtml(signStr)}</span>${fricBadge}</div>
+            </div>
+            <div style="display:flex;justify-content:space-between;font-size:11.5px;color:#94a3b8;">
+              <span>${escapeHtml(e.tier || 'Neutral & Casual')}</span>
+              <span>Familiarity: ${fam.toFixed(0)}%</span>
+            </div>
+            <div class="fam-track"><div class="fam-fill" style="width:${fam}%;"></div></div>
+            ${vibeTxt ? `<div style="font-size:12px;color:#cbd5e1;margin-top:4px;">${escapeHtml(vibeTxt)}</div>` : ''}
+            ${recHtml}
+          </div>`;
+      }).join('') : `<div style="color:var(--text-muted);font-size:12.5px;">No recorded relationships yet.</div>`;
+
+      box.innerHTML = `
+        <div style="background:#111b2e;border:1px solid rgba(148,163,184,0.2);border-radius:9px;padding:12px;margin-bottom:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <div style="font-size:16px;font-weight:700;color:#f8fafc;">${escapeHtml(dispName)}</div>
+            ${typeBadge}
+          </div>
+          <div style="font-size:12px;color:#94a3b8;margin-top:4px;">Connections: <strong>${connectedEdges.length}</strong></div>
+          ${moodHtml}
+        </div>
+        ${cardsHtml}`;
+    }
+
+    function getEdgeCurveControl(s, t, isBi) {
+      const mx = (s.x + t.x) / 2, my = (s.y + t.y) / 2;
+      if (!isBi) return { cx: mx, cy: my, curved: false };
+      const dx = t.x - s.x, dy = t.y - s.y, len = Math.hypot(dx, dy) || 1;
+      const offset = Math.min(34, Math.max(18, len * 0.16));
+      return { cx: mx + (-dy / len) * offset, cy: my + (dx / len) * offset, curved: true };
+    }
+
+    function pointToEdgeDist(px, py, s, t, isBi) {
+      const { cx, cy, curved } = getEdgeCurveControl(s, t, isBi);
+      let minD = Infinity;
+      const steps = curved ? 16 : 8;
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        const qx = curved ? (1 - u) * (1 - u) * s.x + 2 * (1 - u) * u * cx + u * u * t.x : s.x + (t.x - s.x) * u;
+        const qy = curved ? (1 - u) * (1 - u) * s.y + 2 * (1 - u) * u * cy + u * u * t.y : s.y + (t.y - s.y) * u;
+        const d = Math.hypot(px - qx, py - qy);
+        if (d < minD) minD = d;
+      }
+      return minD;
     }
 
     function stepSocialPhysics() {
       const canvas = document.getElementById('socialCanvas');
       if (!canvas) return;
+      resizeSocialCanvas();
       const ctx = canvas.getContext('2d');
-      const W = canvas.width, H = canvas.height;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const W = canvasCssW, H = canvasCssH;
       const nodes = Array.from(graphNodes.values());
 
-      // Fruchterman-Reingold repulsive + spring attractive forces
-      const kRepel = 4800;
+      const kRepel = 7200;
       for (let i = 0; i < nodes.length; i++) {
         for (let j = i + 1; j < nodes.length; j++) {
           const a = nodes[i], b = nodes[j];
           let dx = a.x - b.x, dy = a.y - b.y;
           let dist = Math.sqrt(dx * dx + dy * dy) || 1;
           let force = kRepel / (dist * dist);
+          if (dist < 88) force += (88 - dist) * 0.22;
           let fx = (dx / dist) * force, fy = (dy / dist) * force;
           a.vx += fx; a.vy += fy;
           b.vx -= fx; b.vy -= fy;
@@ -1899,11 +2198,11 @@
       graphEdges.forEach(e => {
         const s = graphNodes.get(e.source), t = graphNodes.get(e.target);
         if (!s || !t) return;
+        const eff = Number(e.effective_affinity ?? e.weight ?? 0);
         let dx = t.x - s.x, dy = t.y - s.y;
         let dist = Math.sqrt(dx * dx + dy * dy) || 1;
-        // Allies pull closer (ideal 120px), rivals push further apart (ideal 210px)
-        let idealDist = e.weight >= 20 ? 125 : (e.weight <= -10 ? 210 : 165);
-        let force = (dist - idealDist) * 0.035;
+        let idealDist = eff >= 20 ? 150 : (eff <= -20 ? 235 : 185);
+        let force = (dist - idealDist) * 0.03;
         let fx = (dx / dist) * force, fy = (dy / dist) * force;
         s.vx += fx; s.vy += fy;
         t.vx -= fx; t.vy -= fy;
@@ -1911,111 +2210,179 @@
 
       nodes.forEach(n => {
         if (n === draggedNode) return;
-        // Gentle center gravity
         n.vx += (W / 2 - n.x) * 0.004;
         n.vy += (H / 2 - n.y) * 0.004;
         n.vx *= 0.78; n.vy *= 0.78;
-        n.x = Math.max(36, Math.min(W - 36, n.x + n.vx));
-        n.y = Math.max(36, Math.min(H - 36, n.y + n.vy));
+        n.x = Math.max(48, Math.min(W - 48, n.x + n.vx));
+        n.y = Math.max(48, Math.min(H - 48, n.y + n.vy));
       });
 
-      // Render Canvas
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, W, H);
+      ctx.save();
+      ctx.translate(viewPanX, viewPanY);
+      ctx.scale(viewZoom, viewZoom);
+
+      const hasSelection = Boolean(selectedNodeId && graphNodes.has(selectedNodeId));
+      const connectedSet = new Set();
+      if (hasSelection) {
+        connectedSet.add(selectedNodeId);
+        graphEdges.forEach(e => {
+          if (e.source === selectedNodeId) connectedSet.add(e.target);
+          if (e.target === selectedNodeId) connectedSet.add(e.source);
+        });
+      }
+
       graphEdges.forEach(e => {
         const s = graphNodes.get(e.source), t = graphNodes.get(e.target);
         if (!s || !t) return;
+        const eff = Number(e.effective_affinity ?? e.weight ?? 0);
+        const fam = Number(e.familiarity ?? 0);
+        const isRel = !hasSelection || e.source === selectedNodeId || e.target === selectedNodeId;
+        const isHov = hoveredEdge === e;
+        const alpha = isRel ? Math.min(0.95, 0.52 + Math.abs(eff) / 220 + (isHov ? 0.25 : 0)) : 0.12;
+        const lw = (1.5 + (Math.abs(eff) / 100) * 1.8 + (fam / 100) * 0.9) * (isHov ? 1.35 : 1.0);
+        const isBi = reciprocalEdgeSet.has(`${e.source}->${e.target}`);
+        const { cx, cy, curved } = getEdgeCurveControl(s, t, isBi);
+
         ctx.beginPath();
         ctx.moveTo(s.x, s.y);
-        ctx.lineTo(t.x, t.y);
-        if (e.weight >= 45) {
-          ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2.8; ctx.setLineDash([]);
-        } else if (e.weight >= 15) {
-          ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.0; ctx.setLineDash([]);
-        } else if (e.weight <= -10) {
-          ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 2.0; ctx.setLineDash([6, 4]);
-        } else {
-          ctx.strokeStyle = '#64748b'; ctx.lineWidth = 1.4; ctx.setLineDash([3, 3]);
-        }
+        if (curved) ctx.quadraticCurveTo(cx, cy, t.x, t.y);
+        else ctx.lineTo(t.x, t.y);
+        ctx.strokeStyle = affinityToRgba(eff, alpha);
+        ctx.lineWidth = lw;
         ctx.stroke();
-        ctx.setLineDash([]);
+
+        const u = 0.72;
+        const ax = curved ? (1 - u) * (1 - u) * s.x + 2 * (1 - u) * u * cx + u * u * t.x : s.x + (t.x - s.x) * u;
+        const ay = curved ? (1 - u) * (1 - u) * s.y + 2 * (1 - u) * u * cy + u * u * t.y : s.y + (t.y - s.y) * u;
+        const tx = curved ? 2 * (1 - u) * (cx - s.x) + 2 * u * (t.x - cx) : (t.x - s.x);
+        const ty = curved ? 2 * (1 - u) * (cy - s.y) + 2 * u * (t.y - cy) : (t.y - s.y);
+        const ang = Math.atan2(ty, tx);
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(ax - 6.5 * Math.cos(ang - 0.45), ay - 6.5 * Math.sin(ang - 0.45));
+        ctx.lineTo(ax - 6.5 * Math.cos(ang + 0.45), ay - 6.5 * Math.sin(ang + 0.45));
+        ctx.closePath();
+        ctx.fillStyle = affinityToRgba(eff, alpha);
+        ctx.fill();
       });
 
       nodes.forEach(n => {
+        const isBot = n.type === 'bot', r = isBot ? 20 : 15;
+        const isSel = n.id === selectedNodeId;
+        ctx.globalAlpha = (hasSelection && !connectedSet.has(n.id)) ? 0.25 : 1.0;
+        if (isBot || isSel) {
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, r + 4.5, 0, Math.PI * 2);
+          ctx.strokeStyle = isSel ? '#f8fafc' : 'rgba(129, 140, 248, 0.45)';
+          ctx.lineWidth = isSel ? 2.5 : 1.5;
+          ctx.stroke();
+        }
         ctx.beginPath();
-        ctx.arc(n.x, n.y, n.type === 'bot' ? 19 : 15, 0, Math.PI * 2);
-        ctx.fillStyle = n.type === 'bot' ? '#6366f1' : '#10b981';
+        ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = isBot ? '#6366f1' : '#0d9488';
         ctx.fill();
-        ctx.lineWidth = 2.5;
-        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#0b1120';
         ctx.stroke();
 
-        ctx.fillStyle = '#f9fafb';
-        ctx.font = '600 12px Inter, sans-serif';
+        const label = n.display_name || n.label || n.id;
+        ctx.font = `${isBot ? '700' : '600'} 12px Inter, system-ui, sans-serif`;
         ctx.textAlign = 'center';
-        ctx.fillText(n.label || n.id, n.x, n.y + 31);
+        ctx.textBaseline = 'middle';
+        const tw = ctx.measureText(label).width;
+        const lx = n.x, ly = n.y + r + 14;
+        ctx.fillStyle = 'rgba(7, 11, 18, 0.82)';
+        ctx.fillRect(lx - tw / 2 - 5, ly - 9, tw + 10, 18);
+        ctx.fillStyle = '#f1f5f9';
+        ctx.fillText(label, lx, ly);
+        ctx.globalAlpha = 1.0;
       });
+      ctx.restore();
 
-      if (document.getElementById('tab-social').classList.contains('active')) {
-        socialRafId = requestAnimationFrame(stepSocialPhysics);
-      } else {
-        socialRafId = null;
-      }
+      if (document.getElementById('tab-social').classList.contains('active')) socialRafId = requestAnimationFrame(stepSocialPhysics);
+      else socialRafId = null;
     }
 
     (function initCanvasInteraction() {
       const canvas = document.getElementById('socialCanvas');
+      const tooltip = document.getElementById('socialEdgeTooltip');
+
       canvas.addEventListener('mousedown', e => {
-        const rect = canvas.getBoundingClientRect();
-        const mx = (e.clientX - rect.left) * (canvas.width / rect.width);
-        const my = (e.clientY - rect.top) * (canvas.height / rect.height);
+        const pt = screenToWorld(e.clientX, e.clientY);
+        pointerDownWorld = pt;
+        didDragPointer = false;
+        draggedNode = null;
         for (const n of graphNodes.values()) {
-          if (Math.hypot(n.x - mx, n.y - my) <= 22) {
-            draggedNode = n;
-            const affStr = n.affinity !== undefined ? (n.affinity > 0 ? '+' + n.affinity : n.affinity) + '/100' : 'Bot Node';
-            document.getElementById('nodeInspectorBox').innerHTML = `
-              <div style="background:#161f30;padding:10px;border-radius:6px;border:1px solid var(--border);">
-                <div style="font-size:15px;font-weight:700;">${n.type === 'bot' ? '🤖' : '👤'} ${escapeHtml(n.label)}</div>
-                <div><strong>Disposition Tier:</strong> ${escapeHtml(n.tier || 'Neutral')} (${escapeHtml(affStr)})</div>
-                <div><strong>Archetype:</strong> ${escapeHtml(n.archetype || 'Channel Co-Star')}</div>
-                <div><strong>Trend:</strong> ${escapeHtml(n.trend || 'Steady')}</div>
-                <div><strong>Recent Catalyst:</strong> ${escapeHtml(n.catalyst || 'None logged')}</div>
-              </div>
-            `;
-            break;
-          }
+          if (Math.hypot(n.x - pt.x, n.y - pt.y) <= (n.type === 'bot' ? 24 : 20)) { draggedNode = n; break; }
+        }
+        if (!draggedNode) {
+          isPanningCanvas = true;
+          panStartX = e.clientX - viewPanX;
+          panStartY = e.clientY - viewPanY;
         }
       });
+
       window.addEventListener('mousemove', e => {
-        if (!draggedNode) return;
-        const rect = canvas.getBoundingClientRect();
-        draggedNode.x = (e.clientX - rect.left) * (canvas.width / rect.width);
-        draggedNode.y = (e.clientY - rect.top) * (canvas.height / rect.height);
-      });
-      window.addEventListener('mouseup', () => { draggedNode = null; });
-      // Mobile touch support for dragging nodes on phones/tablets
-      canvas.addEventListener('touchstart', e => {
-        if (!e.touches.length) return;
-        const t = e.touches[0];
-        const rect = canvas.getBoundingClientRect();
-        const mx = (t.clientX - rect.left) * (canvas.width / rect.width);
-        const my = (t.clientY - rect.top) * (canvas.height / rect.height);
-        for (const n of graphNodes.values()) {
-          if (Math.hypot(n.x - mx, n.y - my) <= 28) {
-            draggedNode = n;
-            e.preventDefault();
-            break;
-          }
+        if (draggedNode) {
+          const pt = screenToWorld(e.clientX, e.clientY);
+          if (pointerDownWorld && Math.hypot(pt.x - pointerDownWorld.x, pt.y - pointerDownWorld.y) > 3) didDragPointer = true;
+          draggedNode.x = pt.x;
+          draggedNode.y = pt.y;
+          return;
         }
-      }, { passive: false });
-      canvas.addEventListener('touchmove', e => {
-        if (!draggedNode || !e.touches.length) return;
-        const t = e.touches[0];
-        const rect = canvas.getBoundingClientRect();
-        draggedNode.x = (t.clientX - rect.left) * (canvas.width / rect.width);
-        draggedNode.y = (t.clientY - rect.top) * (canvas.height / rect.height);
+        if (isPanningCanvas) {
+          if (pointerDownWorld) didDragPointer = true;
+          viewPanX = e.clientX - panStartX;
+          viewPanY = e.clientY - panStartY;
+          return;
+        }
+        if (e.target !== canvas) { if (tooltip) tooltip.style.display = 'none'; hoveredEdge = null; return; }
+        const pt = screenToWorld(e.clientX, e.clientY);
+        let bestEdge = null, bestDist = 9 / viewZoom;
+        for (const ed of graphEdges) {
+          const s = graphNodes.get(ed.source), t = graphNodes.get(ed.target);
+          if (!s || !t) continue;
+          const d = pointToEdgeDist(pt.x, pt.y, s, t, reciprocalEdgeSet.has(`${ed.source}->${ed.target}`));
+          if (d < bestDist) { bestDist = d; bestEdge = ed; }
+        }
+        hoveredEdge = bestEdge;
+        if (bestEdge && tooltip) {
+          const eff = Number(bestEdge.effective_affinity ?? bestEdge.weight ?? 0);
+          const sign = eff > 0 ? `+${eff}` : `${eff}`;
+          const srcN = graphNodes.get(bestEdge.source), tgtN = graphNodes.get(bestEdge.target);
+          const sLbl = (srcN && (srcN.display_name || srcN.label)) || bestEdge.source_label || bestEdge.source;
+          const tLbl = (tgtN && (tgtN.display_name || tgtN.label)) || bestEdge.target_label || bestEdge.target;
+          tooltip.innerHTML = `<strong>${escapeHtml(sLbl)}</strong> ➔ <strong>${escapeHtml(tLbl)}</strong>: <span style="color:${affinityToColor(eff)};font-weight:700;">${escapeHtml(sign)}</span> (${escapeHtml(bestEdge.tier || 'Neutral')})`;
+          tooltip.style.left = Math.min(canvasCssW - 220, Math.max(8, pt.sx + 12)) + 'px';
+          tooltip.style.top = Math.max(8, pt.sy - 28) + 'px';
+          tooltip.style.display = 'block';
+        } else if (tooltip) tooltip.style.display = 'none';
+      });
+
+      window.addEventListener('mouseup', e => {
+        if (!didDragPointer && e.target === canvas) {
+          const pt = screenToWorld(e.clientX, e.clientY);
+          let clicked = null;
+          for (const n of graphNodes.values()) {
+            if (Math.hypot(n.x - pt.x, n.y - pt.y) <= (n.type === 'bot' ? 24 : 20)) { clicked = n; break; }
+          }
+          if (clicked) { selectedNodeId = clicked.id; renderNodeInspector(clicked.id); }
+          else { selectedNodeId = null; renderEmptyInspector(); }
+        }
+        draggedNode = null; isPanningCanvas = false; pointerDownWorld = null;
+      });
+
+      canvas.addEventListener('wheel', e => {
         e.preventDefault();
+        const pt = screenToWorld(e.clientX, e.clientY);
+        const nextZoom = Math.max(0.35, Math.min(3.0, viewZoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+        const scale = nextZoom / viewZoom;
+        viewPanX = pt.sx - (pt.sx - viewPanX) * scale;
+        viewPanY = pt.sy - (pt.sy - viewPanY) * scale;
+        viewZoom = nextZoom;
       }, { passive: false });
-      window.addEventListener('touchend', () => { draggedNode = null; });
     })();
 
     let activeEventSource = null;

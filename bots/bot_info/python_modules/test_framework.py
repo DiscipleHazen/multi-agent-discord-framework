@@ -741,6 +741,73 @@ class TestMainBotAndOrchestrator(unittest.TestCase):
 
             asyncio.run(_exercise())
 
+    def test_part2_enriched_social_graph_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            scache_p = os.path.join(tmpd, "shared_image_cache.json")
+            ltm_p = os.path.join(tmpd, "peter_griffin_long_term_memory.json")
+            uprof_p = os.path.join(tmpd, "peter_griffin_user_profiles.json")
+            gkm_p = os.path.join(tmpd, "general_knowledge.json")
+            cfg_p = os.path.join(tmpd, "channel_configs.json")
+
+            now_v = time.time()
+            core_system.save_json_file({
+                "_active_bots": {
+                    "101": {"bot_id": 101, "display_name": "Peter Griffin", "aliases": ["peter"]},
+                    "999": {"bot_id": 999, "display_name": "Furry Bot", "aliases": ["furry"]},
+                },
+                "_bot_internal_state": {
+                    12345: {
+                        "Peter Griffin": {"valence": 0.45, "arousal": 0.25, "mood_ts": now_v}
+                    }
+                },
+            }, scache_p)
+            core_system.save_json_file([], ltm_p)
+            core_system.save_json_file([], gkm_p)
+            core_system.save_json_file({}, cfg_p)
+            core_system.save_json_file({
+                "Carzen": [
+                    "[S:75|PROJECT|2026-12-09|R:0] Audits the bot codebase",
+                    "Rapport: Salty & Snippy (Affinity: -25/100 | Trend: Cooling Down)",
+                ],
+                "Furry Bot": ["Rapport: Warm & Comfortable (Affinity: +30/100 | Trend: Steady)"],
+                "_rel_meta": {
+                    "Carzen": {
+                        "affinity": -25,
+                        "friction": -10.0,
+                        "familiarity": 42.5,
+                        "vibe_note": "Testing patience with late-night refactors",
+                        "receipts": [{"text": "Broke prod at 2am", "ts": now_v, "severity": 2, "used_count": 0}, "Forgot backups"],
+                        "updated_ts": now_v,
+                    }
+                },
+            }, uprof_p)
+
+            bot_py = os.path.join(tmpd, "peter_griffin_bot.py")
+            with open(bot_py, "w", encoding="utf-8") as bf:
+                bf.write("print('dummy')\n")
+            sup = orchestrator.MultiBotSupervisor([bot_py], data_dir=tmpd, enable_hot_reload=False)
+
+            snap = orchestrator.build_control_plane_state_snapshot(
+                sup, scache_p, uprof_p, ltm_p, gkm_p, cfg_p
+            )
+            sg = snap["social_graph"]
+            node_ids = {n["id"]: n for n in sg["nodes"]}
+            self.assertIn("peter_griffin", node_ids)
+            self.assertNotIn("furry", node_ids)
+            self.assertIn("carzen", node_ids)
+            self.assertEqual(node_ids["peter_griffin"]["display_name"], "Peter Griffin")
+            self.assertEqual(node_ids["peter_griffin"]["connections"], 1)
+            self.assertIn("mood", node_ids["peter_griffin"])
+            self.assertAlmostEqual(node_ids["peter_griffin"]["mood"]["valence"], 0.45, places=2)
+
+            self.assertEqual(len(sg["edges"]), 1)
+            ed = sg["edges"][0]
+            self.assertEqual(ed["affinity"], -25)
+            self.assertEqual(ed["effective_affinity"], -35)
+            self.assertEqual(ed["familiarity"], 42.5)
+            self.assertEqual(ed["vibe_note"], "Testing patience with late-night refactors")
+            self.assertEqual(ed["receipts"], ["Broke prod at 2am", "Forgot backups"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
