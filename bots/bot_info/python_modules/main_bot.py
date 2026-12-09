@@ -1798,7 +1798,7 @@ def run_bot(
                             channel_id, clean_content, is_substantive_question=is_substantive_q
                         )
                         is_heavy_output_req = bool(
-                            is_explicit_image_req or is_explicit_meme_req or is_explicit_voice_req
+                            is_explicit_img_req or is_explicit_meme_req or is_explicit_voice_req
                             or re.search(r"\b(?:explain|detail|code|script|step[\s-]by[\s-]step|essay|list)\b", clean_content or "", re.IGNORECASE)
                         )
                         effective_max_tokens = output_length if is_heavy_output_req else max(140, min(output_length, cadence_cap))
