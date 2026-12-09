@@ -2,9 +2,12 @@ import os
 import re
 import html
 import math
+import time
+import socket
 import asyncio
 import tempfile
 import threading
+import ipaddress
 import urllib.parse
 import random
 from io import BytesIO
@@ -18,7 +21,7 @@ from config import (
     KLIPY_REGEX, DIRECT_GIF_URL_REGEX, DIRECT_MEDIA_URL_REGEX,
     KNOWN_MEDIA_HOST_REGEX, URL_REGEX,
     OG_VIDEO_REGEX_1, OG_VIDEO_REGEX_2, OG_IMAGE_REGEX_1, OG_IMAGE_REGEX_2,
-    STOPWORDS, MEME_PLACEHOLDER_REGEX
+    STOPWORDS, MEME_PLACEHOLDER_REGEX, MEME_PLACEHOLDER_SET
 )
 from core_system import get_http_session, sanitize_url
 
@@ -53,15 +56,7 @@ GENERIC_GIF_FILENAMES = frozenset({
     "giphy", "tenor", "klipy", "image", "media", "output", "animation", "video"
 })
 
-MEME_CAPTION_PLACEHOLDER_GUARD = frozenset({
-    "top text", "bottom text", "top caption", "bottom caption",
-    "short top caption", "short bottom punchline", "bottom punchline",
-    "short top text", "short bottom text", "caption 1", "caption 2",
-    "text 1", "text 2", "setup", "punchline", "insert top text",
-    "insert bottom text", "insert caption", "none", "n/a", "null",
-    "empty", "no text", "no caption", "blank", "witty setup line",
-    "witty punchline", "setup line", "punchline caption", "setup caption"
-})
+MEME_CAPTION_PLACEHOLDER_GUARD = MEME_PLACEHOLDER_SET
 
 FONT_CANDIDATES = (
     "impact.ttf", "Impact.ttf",
@@ -141,6 +136,8 @@ def _get_cached_meme_font(sz: int):
             f_obj = ImageFont.load_default(size=sz)
         except TypeError:
             f_obj = ImageFont.load_default()
+        if len(_FONT_SIZE_CACHE) >= _MAX_FONT_CACHE_ITEMS:
+            _FONT_SIZE_CACHE.pop(next(iter(_FONT_SIZE_CACHE)), None)
         _FONT_SIZE_CACHE[sz] = f_obj
         return f_obj
 
@@ -428,10 +425,16 @@ def compute_dhash_64(image_bytes_or_pil: bytes | Image.Image) -> int | None:
         return None
     try:
         if isinstance(image_bytes_or_pil, (bytes, bytearray)):
+            if len(image_bytes_or_pil) > MAX_DOWNLOAD_BYTES:
+                return None
             with Image.open(BytesIO(image_bytes_or_pil)) as raw_im:
+                if raw_im.width * raw_im.height > 25_000_000 or max(raw_im.size) > 8192:
+                    return None
                 gray = raw_im.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
                 pixels = list(gray.getdata())
         elif isinstance(image_bytes_or_pil, Image.Image):
+            if image_bytes_or_pil.width * image_bytes_or_pil.height > 25_000_000 or max(image_bytes_or_pil.size) > 8192:
+                return None
             gray = image_bytes_or_pil.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
             pixels = list(gray.getdata())
         else:
@@ -578,6 +581,8 @@ def preprocess_image_bytes(image_bytes: bytes, max_dim: int = 1024) -> bytes | N
     with _DECODE_THREAD_SEMAPHORE:
         try:
             with Image.open(BytesIO(image_bytes)) as img:
+                if img.width * img.height > 25_000_000 or max(img.size) > 8192:
+                    return None
                 n_frames = getattr(img, "n_frames", 1)
                 is_anim = getattr(img, "is_animated", False) and n_frames > 1
 
@@ -586,9 +591,10 @@ def preprocess_image_bytes(image_bytes: bytes, max_dim: int = 1024) -> bytes | N
                     return _build_multi_frame_grid([rgb_img], max_dim=max_dim)
 
                 # Upgrade #2 — Temporal Action-Flux (L1) + Shannon Entropy Keyframe Selection
+                effective_n_frames = min(n_frames, 300)
                 sampled_frames = []
-                if n_frames <= 4:
-                    for f_idx in range(n_frames):
+                if effective_n_frames <= 4:
+                    for f_idx in range(effective_n_frames):
                         try:
                             img.seek(f_idx)
                             sampled_frames.append(_convert_pil_frame_to_rgb(img, apply_exif=False))
@@ -597,10 +603,10 @@ def preprocess_image_bytes(image_bytes: bytes, max_dim: int = 1024) -> bytes | N
                 else:
                     # Divide timeline into 4 chronological buckets and pick highest (Entropy + L1 Action-Flux) frame per bucket
                     bucket_edges = [
-                        (max(0, int(n_frames * 0.04)), max(1, int(n_frames * 0.26))),
-                        (int(n_frames * 0.26), max(int(n_frames * 0.26) + 1, int(n_frames * 0.50))),
-                        (int(n_frames * 0.50), max(int(n_frames * 0.50) + 1, int(n_frames * 0.74))),
-                        (int(n_frames * 0.74), min(n_frames, max(int(n_frames * 0.74) + 1, int(n_frames * 0.96)))),
+                        (max(0, int(effective_n_frames * 0.04)), max(1, int(effective_n_frames * 0.26))),
+                        (int(effective_n_frames * 0.26), max(int(effective_n_frames * 0.26) + 1, int(effective_n_frames * 0.50))),
+                        (int(effective_n_frames * 0.50), max(int(effective_n_frames * 0.50) + 1, int(effective_n_frames * 0.74))),
+                        (int(effective_n_frames * 0.74), min(effective_n_frames, max(int(effective_n_frames * 0.74) + 1, int(effective_n_frames * 0.96)))),
                     ]
                     prev_sig: list[int] | None = None
                     for b_start, b_end in bucket_edges:
@@ -744,36 +750,88 @@ def extract_video_frame_bytes(raw_bytes: bytes, suffix: str = ".mp4") -> bytes |
         return None
 
 
+def _is_safe_public_url(url: str) -> bool:
+    """
+    Validates that `url` uses http/https and resolves only to public, non-loopback,
+    non-link-local, non-private IP addresses (SSRF protection).
+    """
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addr_infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+        if not addr_infos:
+            return False
+        for _, _, _, _, sockaddr in addr_infos:
+            ip_str = sockaddr[0].split("%")[0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            ):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 async def safe_download_url_bytes(url: str, timeout: int = 8) -> tuple[bytes | None, str]:
     """
-    Safely downloads up to MAX_DOWNLOAD_BYTES from a URL and returns (bytes, content_type).
+    Safely downloads up to MAX_DOWNLOAD_BYTES from a public URL and returns (bytes, content_type),
+    enforcing SSRF IP/redirect validation and an overall wall-clock deadline.
     """
     clean_url = sanitize_url(url)
     if not clean_url:
         return None, ""
 
     def _fetch():
-        with get_http_session().get(
-            clean_url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-            timeout=timeout,
-            stream=True
-        ) as r:
-            if r.status_code != 200:
+        current_url = clean_url
+        session = get_http_session()
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        deadline = time.monotonic() + max(timeout * 2, timeout + 5)
+
+        for _ in range(4):
+            if not _is_safe_public_url(current_url):
                 return None, ""
-            ctype = r.headers.get("Content-Type", "").lower()
-            clen = r.headers.get("Content-Length")
-            if clen and clen.isdigit() and int(clen) > MAX_DOWNLOAD_BYTES:
-                return None, ""
-            chunks = []
-            downloaded = 0
-            for chunk in r.iter_content(chunk_size=65536):
-                if chunk:
-                    chunks.append(chunk)
-                    downloaded += len(chunk)
-                    if downloaded > MAX_DOWNLOAD_BYTES:
+            with session.get(
+                current_url,
+                headers=headers,
+                timeout=timeout,
+                stream=True,
+                allow_redirects=False
+            ) as r:
+                if r.status_code in (301, 302, 303, 307, 308):
+                    loc = r.headers.get("Location", "").strip()
+                    if not loc:
                         return None, ""
-            return b"".join(chunks), ctype
+                    next_url = sanitize_url(urllib.parse.urljoin(current_url, loc))
+                    if not next_url:
+                        return None, ""
+                    current_url = next_url
+                    continue
+                if r.status_code != 200:
+                    return None, ""
+                ctype = r.headers.get("Content-Type", "").lower()
+                clen = r.headers.get("Content-Length")
+                if clen and clen.isdigit() and int(clen) > MAX_DOWNLOAD_BYTES:
+                    return None, ""
+                chunks = []
+                downloaded = 0
+                for chunk in r.iter_content(chunk_size=65536):
+                    if time.monotonic() > deadline:
+                        return None, ""
+                    if chunk:
+                        chunks.append(chunk)
+                        downloaded += len(chunk)
+                        if downloaded > MAX_DOWNLOAD_BYTES:
+                            return None, ""
+                return b"".join(chunks), ctype
+        return None, ""
 
     try:
         return await asyncio.to_thread(_fetch)
@@ -792,7 +850,7 @@ async def _process_downloaded_media_bytes(raw_bytes: bytes, content_type: str, m
         processed = await asyncio.to_thread(extract_video_frame_bytes, raw_bytes, vid_ext)
         if processed:
             return _cache_processed_media(media_url, processed)
-    if ctype.startswith("image/") or url_base.endswith(VALID_IMG_EXTS) or not ctype.startswith("text/"):
+    elif ctype.startswith("image/") or url_base.endswith(VALID_IMG_EXTS) or not ctype.startswith("text/"):
         processed = await asyncio.to_thread(preprocess_image_bytes, raw_bytes)
         if processed:
             return _cache_processed_media(media_url, processed)
@@ -867,11 +925,22 @@ async def fetch_image_bytes_from_message(message: discord.Message) -> bytes | No
         if YT_REGEX.search(embed_page_url):
             continue
         embed_type = str(getattr(embed, "type", "") or "").lower()
+        img_obj = getattr(embed, "image", None)
+        img_u = str(getattr(img_obj, "url", "") or "") if img_obj else ""
+        thumb_obj = getattr(embed, "thumbnail", None)
+        thumb_u = str(getattr(thumb_obj, "url", "") or "") if thumb_obj else ""
+        has_media_host_asset = (
+            KNOWN_MEDIA_HOST_REGEX.search(img_u)
+            or DIRECT_GIF_URL_REGEX.search(img_u)
+            or KNOWN_MEDIA_HOST_REGEX.search(thumb_u)
+            or DIRECT_GIF_URL_REGEX.search(thumb_u)
+        )
         is_article_card = (
             embed_type in ("link", "article", "rich")
             and bool(getattr(embed, "title", None) or getattr(embed, "description", None))
             and not KNOWN_MEDIA_HOST_REGEX.search(embed_page_url)
             and not DIRECT_MEDIA_URL_REGEX.search(embed_page_url)
+            and not has_media_host_asset
         )
         if is_article_card:
             continue
@@ -1059,7 +1128,7 @@ def render_meme_captions(image_bytes: bytes, top_text: str = "", bottom_text: st
         try:
             with Image.open(BytesIO(image_bytes)) as raw_img:
                 img = raw_img.convert("RGBA")
-            draw = ImageDraw.Draw(img)
+            draw = ImageDraw.Draw(img, "RGBA")
             w, h = img.size
 
             def _wrap_lines(words: list[str], font, max_w: int) -> tuple[list[str], int]:

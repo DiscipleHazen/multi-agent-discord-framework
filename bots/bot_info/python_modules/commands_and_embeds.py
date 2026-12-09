@@ -2,7 +2,6 @@ import os
 import re
 import glob
 import time
-import asyncio
 import discord
 
 from core_system import load_json_file, update_json_file
@@ -10,6 +9,7 @@ from bot_discovery import get_other_active_bots, _term_boundary_pattern
 from memory_and_context import (
     find_canonical_username, consolidate_and_append_fact,
     _extract_base_username, _extract_saved_rapport_state_full,
+    _extract_saved_rapport_tier,
     _get_disposition_tier_label, _derive_relationship_archetype,
     RAPPORT_ENTRY_REGEX
 )
@@ -227,7 +227,7 @@ def build_whoami_embed(
     sc, tr, cat, _ = _extract_saved_rapport_state_full(
         facts, persona_prompt=persona_prompt, target_name=target_canon
     )
-    tier_lbl = _get_disposition_tier_label(sc)
+    tier_lbl = _get_disposition_tier_label(sc, previous_tier=_extract_saved_rapport_tier(facts))
     arch_lbl = _derive_relationship_archetype(
         sc, tr, is_fellow_bot=is_target_bot, had_past_friction=(sc < 0)
     )
@@ -275,8 +275,9 @@ def build_whoami_embed(
             else:
                 general_facts.append(formatted_line)
 
-        ordered_lines = pinned_core + general_facts[-14:]
-        facts_lines = "\n".join(ordered_lines[-15:])
+        max_gen = max(1, 15 - min(len(pinned_core), 6))
+        ordered_lines = pinned_core[:6] + general_facts[-max_gen:]
+        facts_lines = "\n".join(ordered_lines[:15])
         if len(facts_lines) > 1000:
             facts_lines = facts_lines[:995] + "..."
         embed.add_field(
@@ -357,7 +358,8 @@ def build_social_graph_embed(
             bar = build_affinity_progress_bar(sc, width=8)
             cat_snip = f" — *{cat[:65]}*" if cat else ""
             lines.append(f"{icon} **{uname}** ({bar} • *{arch}*){cat_snip}")
-        return "\n".join(lines) if lines else "*None*"
+        out = "\n".join(lines) if lines else "*None*"
+        return out[:1017] + "..." if len(out) > 1020 else out
 
     if inner_circle:
         embed.add_field(name="👑 Trusted Inner Circle & Bonded Companions", value=_fmt_group(inner_circle), inline=False)
@@ -466,19 +468,35 @@ def discover_all_bot_perspectives(
         ch_f = hb_info.get("channel_config_file") or reg_info.get("channel_config_file") or ""
         norm_b = re.sub(r"[^a-z0-9]", "", b_name.lower())
         if (not up_f or not os.path.exists(up_f)) and ltm_dir and os.path.isdir(ltm_dir):
+            best_up = ""
+            best_up_len = -1
             for cand_p in sorted(glob.glob(os.path.join(ltm_dir, "*_user_profiles.json"))):
                 stem = os.path.basename(cand_p).replace("_user_profiles.json", "").lower()
                 norm_s = re.sub(r"[^a-z0-9]", "", stem)
-                if norm_s and (norm_s in norm_b or norm_b in norm_s or ("cat" in norm_s and "cat" in norm_b)):
-                    up_f = cand_p
+                if norm_s == norm_b:
+                    best_up = cand_p
                     break
+                if norm_s and (norm_s in norm_b or norm_b in norm_s or ("cat" in norm_s and "cat" in norm_b)):
+                    if len(norm_s) > best_up_len:
+                        best_up = cand_p
+                        best_up_len = len(norm_s)
+            if best_up:
+                up_f = best_up
         if (not ch_f or not os.path.exists(ch_f)) and cfg_dir and os.path.isdir(cfg_dir):
+            best_ch = ""
+            best_ch_len = -1
             for cand_c in sorted(glob.glob(os.path.join(cfg_dir, "*_channel_configs.json"))):
                 stem = os.path.basename(cand_c).replace("_channel_configs.json", "").lower()
                 norm_s = re.sub(r"[^a-z0-9]", "", stem)
-                if norm_s and (norm_s in norm_b or norm_b in norm_s or ("cat" in norm_s and "cat" in norm_b)):
-                    ch_f = cand_c
+                if norm_s == norm_b:
+                    best_ch = cand_c
                     break
+                if norm_s and (norm_s in norm_b or norm_b in norm_s or ("cat" in norm_s and "cat" in norm_b)):
+                    if len(norm_s) > best_ch_len:
+                        best_ch = cand_c
+                        best_ch_len = len(norm_s)
+            if best_ch:
+                ch_f = best_ch
         return (up_f or default_user_profiles_file), (ch_f or default_channel_config_file)
 
     scache = load_json_file(shared_image_cache_file, {}) if shared_image_cache_file else {}
@@ -587,7 +605,7 @@ def build_fleet_main_menu_embed(
         canon_caller = find_canonical_username(caller_name, uprof, {caller_name})
         c_facts = uprof.get(canon_caller, []) if isinstance(uprof.get(canon_caller), list) else []
         sc, tr, _, _ = _extract_saved_rapport_state_full(c_facts, target_name=canon_caller)
-        tier_l = _get_disposition_tier_label(sc)
+        tier_l = _get_disposition_tier_label(sc, previous_tier=_extract_saved_rapport_tier(c_facts))
         bar_s = build_affinity_progress_bar(sc, width=8)
         fact_cnt = len([f for f in c_facts if not RAPPORT_ENTRY_REGEX.match(str(f).strip())])
         standing_lines.append(
@@ -595,21 +613,28 @@ def build_fleet_main_menu_embed(
         )
 
     if fleet_lines:
+        fleet_val = "\n".join(fleet_lines[:8])
+        if len(fleet_val) > 1020:
+            fleet_val = fleet_val[:1017] + "..."
         embed.add_field(
             name=f"🤖 Bot Fleet & #{channel_name} Channel Settings ({len(fleet_lines)} Bots)",
-            value="\n".join(fleet_lines[:8]),
+            value=fleet_val,
             inline=False,
         )
 
     if standing_lines:
+        stand_val = "\n".join(standing_lines[:8])
+        if len(stand_val) > 1020:
+            stand_val = stand_val[:1017] + "..."
         embed.add_field(
             name=f"🤝 {caller_name}'s Standing Across All Bots",
-            value="\n".join(standing_lines[:8]),
+            value=stand_val,
             inline=False,
         )
 
     scache = load_json_file(shared_image_cache_file, {}) if shared_image_cache_file else {}
-    r_state = scache.get("_room_state", {}).get(str(channel_id), {})
+    room_map = scache.get("_room_state", {})
+    r_state = (room_map.get(channel_id) or room_map.get(str(channel_id)) or {}) if isinstance(room_map, dict) else {}
     if not isinstance(r_state, dict):
         r_state = {}
     topic = r_state.get("active_topic", "General chat")
@@ -654,6 +679,12 @@ if _HAS_DISCORD_UI:
             # STRICT OWNERSHIP INVARIANT: Always bind to interaction.user.display_name!
             caller_name = getattr(interaction.user, "display_name", None) or self.caller_display_name
             raw_text = str(self.fact_input.value or "").strip()
+            if re.match(r"^(?:__RAPPORT_SHIFT__:|(?:Rapport|Disposition(?:\s+Note)?|Attitude|Relationship)\s*:)", raw_text, re.IGNORECASE):
+                await interaction.response.send_message(
+                    "🛡️ **Blocked**: Relationship/Rapport entries cannot be manually added via the fact modal.",
+                    ephemeral=True,
+                )
+                return
             safe_fact = sanitize_or_reject_sensitive_pii(raw_text)
             if not safe_fact:
                 await interaction.response.send_message(
@@ -668,7 +699,7 @@ if _HAS_DISCORD_UI:
             saved_holder = {"added": False, "canon": caller_name}
 
             def _mutate(uprof: dict) -> dict:
-                canon = find_canonical_username(caller_name, uprof, {caller_name})
+                canon = find_canonical_username(caller_name, uprof, {caller_name}, allow_prefix=False)
                 saved_holder["canon"] = canon
                 uprof.setdefault(canon, [])
                 saved_holder["added"] = consolidate_and_append_fact(packed, uprof[canon], max_items=35)
@@ -694,10 +725,11 @@ if _HAS_DISCORD_UI:
             ]
             for idx, raw_f in enumerate(non_rapport[-20:]):
                 clean_lbl = format_fact_for_display(raw_f, include_badge=True)
+                plain_val = unpack_salience_fact(raw_f)["text"]
                 options.append(
                     discord.SelectOption(
                         label=clean_lbl[:95],
-                        value= unpack_salience_fact(raw_f)["text"][:95],
+                        value=f"{idx}:{plain_val[:85]}",
                         description="Click to delete this fact from your profile",
                     )
                 )
@@ -723,18 +755,25 @@ if _HAS_DISCORD_UI:
                 await interaction.response.send_message("ℹ️ You don't have any logged facts to delete yet.", ephemeral=True)
                 return
 
+            target_prefix = selected_val.split(":", 1)[1] if ":" in selected_val else selected_val
             removed_holder = {"count": 0}
 
             def _del_fact(uprof: dict) -> dict:
-                canon = find_canonical_username(caller, uprof, {caller})
+                canon = find_canonical_username(caller, uprof, {caller}, allow_prefix=False)
                 existing = uprof.get(canon, [])
                 if not isinstance(existing, list):
                     return uprof
                 kept = []
+                removed_once = False
                 for f in existing:
                     plain_txt = unpack_salience_fact(str(f))["text"]
-                    if selected_val.lower() in plain_txt.lower() and not RAPPORT_ENTRY_REGEX.match(str(f).strip()):
+                    if (
+                        not removed_once
+                        and not RAPPORT_ENTRY_REGEX.match(str(f).strip())
+                        and (plain_txt.lower() == target_prefix.lower() or plain_txt[:85].lower() == target_prefix.lower())
+                    ):
                         removed_holder["count"] += 1
+                        removed_once = True
                     else:
                         kept.append(f)
                 uprof[canon] = kept
@@ -742,7 +781,7 @@ if _HAS_DISCORD_UI:
 
             update_json_file(self.user_profiles_file, {}, _del_fact)
             await interaction.response.send_message(
-                f"🗑️ Removed `{selected_val}` from **{caller}**'s profile.",
+                f"🗑️ Removed `{target_prefix}` from **{caller}**'s profile.",
                 ephemeral=True,
             )
 
@@ -758,7 +797,7 @@ if _HAS_DISCORD_UI:
             self.user_profiles_file = user_profiles_file
             self.caller_name = caller_name
             uprof = load_json_file(user_profiles_file, {})
-            canon = find_canonical_username(caller_name, uprof, {caller_name})
+            canon = find_canonical_username(caller_name, uprof, {caller_name}, allow_prefix=False)
             caller_facts = uprof.get(canon, []) if isinstance(uprof.get(canon), list) else []
             self.add_item(EphemeralFactDeleteSelect(user_profiles_file, caller_name, caller_facts))
 
@@ -772,7 +811,7 @@ if _HAS_DISCORD_UI:
             caller = getattr(interaction.user, "display_name", None) or self.caller_name
 
             def _wipe(uprof: dict) -> dict:
-                canon = find_canonical_username(caller, uprof, {caller})
+                canon = find_canonical_username(caller, uprof, {caller}, allow_prefix=False)
                 existing = uprof.get(canon, [])
                 if isinstance(existing, list):
                     # Preserve Rapport standing while wiping personal facts
@@ -886,9 +925,8 @@ if _HAS_DISCORD_UI:
             if not getattr(getattr(interaction.user, "guild_permissions", None), "administrator", False):
                 await interaction.response.send_message("🚫 Only Server Administrators can access the Web-UI Control Plane.", ephemeral=True)
                 return
-            import os as _os
-            tok = _os.getenv("WEBUI_ADMIN_TOKEN", "").strip()
-            pub_url = _os.getenv("WEBUI_PUBLIC_URL", "").strip().rstrip("/")
+            tok = os.getenv("WEBUI_ADMIN_TOKEN", "").strip()
+            pub_url = os.getenv("WEBUI_PUBLIC_URL", "").strip().rstrip("/")
             local_link = f"http://127.0.0.1:8765/?token={tok}" if tok else "http://127.0.0.1:8765"
             pub_line = f"\n• **Remote / Tunnel Admin Link:** {pub_url}/?token={tok}" if pub_url else ""
             await interaction.response.send_message(
@@ -941,17 +979,24 @@ if _HAS_DISCORD_UI:
         def __init__(self, hub_view: "DossierHubView", candidates: list[str], all_bot_names: set[str]):
             self.hub_view = hub_view
             options = []
-            for uname in candidates[:25]:
+            seen_vals = set()
+            for uname in candidates:
+                val = uname[:95]
+                if val in seen_vals:
+                    continue
+                seen_vals.add(val)
                 is_b = any(_extract_base_username(uname) == _extract_base_username(bn) for bn in all_bot_names)
                 options.append(
                     discord.SelectOption(
                         label=f"Inspect: {uname}"[:95],
-                        value=uname[:95],
+                        value=val,
                         emoji="🤖" if is_b else "👤",
                         default=(uname == hub_view.current_target),
                         description="Fellow Bot Co-Star" if is_b else "Server Member Dossier",
                     )
                 )
+                if len(options) >= 25:
+                    break
             if not options:
                 options.append(discord.SelectOption(label=f"Inspect: {hub_view.current_target}"[:95], value=hub_view.current_target[:95]))
             super().__init__(
@@ -965,7 +1010,7 @@ if _HAS_DISCORD_UI:
         async def callback(self, interaction: discord.Interaction):
             self.hub_view.current_target = self.values[0]
             self.hub_view.active_mode = "dossier"
-            embed = self.hub_view.build_Target_dossier_embed(self.hub_view.current_target)
+            embed = self.hub_view.build_target_dossier_embed(self.hub_view.current_target)
             await interaction.response.edit_message(embed=embed, view=self.hub_view)
 
 
@@ -993,6 +1038,7 @@ if _HAS_DISCORD_UI:
             initial_mode: str = "dossier",
         ):
             super().__init__(timeout=300)
+            self._initial_bot_name = bot_display_name
             self.bot_display_name = bot_display_name
             self.current_target = current_target
             self.persona_prompt = persona_prompt
@@ -1062,11 +1108,12 @@ if _HAS_DISCORD_UI:
                 )
             if self.active_mode == "social":
                 uprof = load_json_file(self.user_profiles_file, {})
+                active_persona = self.persona_prompt if self.bot_display_name == self._initial_bot_name else ""
                 return build_social_graph_embed(
                     bot_display_name=self.bot_display_name,
                     user_profiles=uprof,
                     other_bot_names=self.other_bot_names,
-                    persona_prompt="",
+                    persona_prompt=active_persona,
                 )
             if self.active_mode == "chapters":
                 chapters = get_merged_episodic_chapters(
@@ -1077,9 +1124,9 @@ if _HAS_DISCORD_UI:
                     channel_name=self.channel_name,
                     chapters_list=chapters,
                 )
-            return self.build_Target_dossier_embed(self.current_target)
+            return self.build_target_dossier_embed(self.current_target)
 
-        def build_Target_dossier_embed(self, target_name: str) -> discord.Embed:
+        def build_target_dossier_embed(self, target_name: str) -> discord.Embed:
             uprof = load_json_file(self.user_profiles_file, {})
             canon = find_canonical_username(target_name, uprof, {target_name} | self.all_bot_names)
             facts = uprof.get(canon, []) if isinstance(uprof.get(canon), list) else []
@@ -1087,12 +1134,13 @@ if _HAS_DISCORD_UI:
             scache = load_json_file(self.shared_image_cache_file, {})
             last_seen_map = scache.get("_user_last_seen_ts", {}) if isinstance(scache.get("_user_last_seen_ts"), dict) else {}
             last_ts = last_seen_map.get(canon.lower()) or last_seen_map.get(_extract_base_username(canon))
+            active_persona = self.persona_prompt if self.bot_display_name == self._initial_bot_name else ""
             return build_whoami_embed(
                 bot_display_name=self.bot_display_name,
                 target_canon=canon,
                 facts=facts,
                 is_target_bot=is_b,
-                persona_prompt="",
+                persona_prompt=active_persona,
                 last_seen_ts=last_ts,
             )
 
@@ -1106,18 +1154,19 @@ if _HAS_DISCORD_UI:
         @discord.ui.button(label="🗂️ Dossier", style=discord.ButtonStyle.primary, row=2)
         async def tab_dossier(self, interaction: discord.Interaction, button: discord.ui.Button):
             self.active_mode = "dossier"
-            embed = self.build_Target_dossier_embed(self.current_target)
+            embed = self.build_target_dossier_embed(self.current_target)
             await interaction.response.edit_message(embed=embed, view=self)
 
         @discord.ui.button(label="🌐 Social Graph", style=discord.ButtonStyle.secondary, row=2)
         async def tab_social(self, interaction: discord.Interaction, button: discord.ui.Button):
             self.active_mode = "social"
             uprof = load_json_file(self.user_profiles_file, {})
+            active_persona = self.persona_prompt if self.bot_display_name == self._initial_bot_name else ""
             embed = build_social_graph_embed(
                 bot_display_name=self.bot_display_name,
                 user_profiles=uprof,
                 other_bot_names=self.other_bot_names,
-                persona_prompt="",
+                persona_prompt=active_persona,
             )
             await interaction.response.edit_message(embed=embed, view=self)
 
@@ -1215,24 +1264,31 @@ if _HAS_DISCORD_UI:
                     ephemeral=True,
                 )
                 return
-            if not is_admin:
-                self._redraw_count += 1
             await interaction.response.defer()
             from ai_services import generate_image_attachment
 
-            new_file, err = await generate_image_attachment(
-                self.img_prompt,
-                self.image_gen_model,
-                self.api_key,
-                self.bot_id,
-                self.bot_name,
-                self.channel_id,
-                self.trigger_msg_id,
-                self.shared_image_cache_file,
-                meme_top_text=self.meme_top_text,
-                meme_bottom_text=self.meme_bottom_text,
-            )
+            try:
+                new_file, err = await generate_image_attachment(
+                    self.img_prompt,
+                    self.image_gen_model,
+                    self.api_key,
+                    self.bot_id,
+                    self.bot_name,
+                    self.channel_id,
+                    self.trigger_msg_id,
+                    self.shared_image_cache_file,
+                    meme_top_text=self.meme_top_text,
+                    meme_bottom_text=self.meme_bottom_text,
+                )
+            except Exception as e:
+                await interaction.followup.send(
+                    content=f"*(Redraw failed: {e})*",
+                    ephemeral=True,
+                )
+                return
             if new_file:
+                if not is_admin:
+                    self._redraw_count += 1
                 is_meme = bool(self.meme_top_text.strip() or self.meme_bottom_text.strip())
                 fname = "redrawn_meme.png" if is_meme else "redrawn_image.png"
                 await interaction.followup.send(
@@ -1468,7 +1524,7 @@ async def handle_bot_commands(
         caller_disp = message.author.display_name
 
         def _forget_self(uprof_dict):
-            canon = find_canonical_username(caller_disp, uprof_dict, {caller_disp})
+            canon = find_canonical_username(caller_disp, uprof_dict, {caller_disp}, allow_prefix=False)
             existing = uprof_dict.get(canon, [])
             if not isinstance(existing, list) or not existing:
                 return uprof_dict
@@ -1579,10 +1635,14 @@ async def handle_bot_commands(
         return True
 
     if "admin chances" in content_lower:
-        nums = re.findall(r"[\d\.]+", content_lower.split("admin chances")[1])
+        nums = re.findall(r"\d+(?:\.\d+)?", content_lower.split("admin chances")[1])
         if len(nums) >= 2:
-            r_val = max(0.0, min(1.0, float(nums[0])))
-            e_val = max(0.0, min(1.0, float(nums[1])))
+            try:
+                r_val = max(0.0, min(1.0, float(nums[0])))
+                e_val = max(0.0, min(1.0, float(nums[1])))
+            except ValueError:
+                await message.channel.send("⚠️ Invalid number format for `admin chances`.")
+                return True
             def _chances(c):
                 c.setdefault(channel_id, {})["resp_chance"] = r_val
                 c[channel_id]["emoji_chance"] = e_val
@@ -1592,9 +1652,13 @@ async def handle_bot_commands(
         return True
 
     if "admin random" in content_lower:
-        nums = re.findall(r"[\d\.]+", content_lower.split("admin random")[1])
+        nums = re.findall(r"\d+(?:\.\d+)?", content_lower.split("admin random")[1])
         if len(nums) >= 1:
-            int_val = max(0.0, float(nums[0]))
+            try:
+                int_val = max(0.0, float(nums[0]))
+            except ValueError:
+                await message.channel.send("⚠️ Invalid number format for `admin random`.")
+                return True
             def _rand(c):
                 c.setdefault(channel_id, {})["random_interval"] = int_val
                 return c
@@ -1603,9 +1667,13 @@ async def handle_bot_commands(
         return True
 
     if "admin temp" in content_lower:
-        nums = re.findall(r"[\d\.]+", content_lower.split("admin temp")[1])
+        nums = re.findall(r"\d+(?:\.\d+)?", content_lower.split("admin temp")[1])
         if len(nums) >= 1:
-            t_val = max(0.1, min(1.5, float(nums[0])))
+            try:
+                t_val = max(0.1, min(1.5, float(nums[0])))
+            except ValueError:
+                await message.channel.send("⚠️ Invalid number format for `admin temp`.")
+                return True
             def _temp(c):
                 c.setdefault(channel_id, {})["temperature"] = t_val
                 return c
@@ -1627,13 +1695,12 @@ async def handle_bot_commands(
         return True
 
     if "admin webui" in content_lower or "admin dashboard" in content_lower:
-        import os as _os
         scache_w = load_json_file(shared_image_cache_file, {})
         w_info = scache_w.get("_webui_control_plane_info", {}) if isinstance(scache_w.get("_webui_control_plane_info"), dict) else {}
-        tok = _os.getenv("WEBUI_ADMIN_TOKEN", "").strip()
+        tok = os.getenv("WEBUI_ADMIN_TOKEN", "").strip()
         local_u = w_info.get("local_url", "http://127.0.0.1:8765")
         lan_u = w_info.get("lan_url", local_u)
-        pub_u = w_info.get("public_url") or _os.getenv("WEBUI_PUBLIC_URL", "").strip().rstrip("/")
+        pub_u = w_info.get("public_url") or os.getenv("WEBUI_PUBLIC_URL", "").strip().rstrip("/")
         q_sfx = f"/?token={tok}" if tok else ""
         dm_text = (
             f"🔒 **{client.user.display_name} — Admin Web-UI Control Plane Access**\n"
@@ -1727,7 +1794,7 @@ async def handle_bot_commands(
             def _manual_gen(gen_list):
                 if not isinstance(gen_list, list):
                     gen_list = []
-                consolidate_and_append_fact(safe_f, gen_list, max_items=80)
+                consolidate_and_append_fact(safe_f, gen_list, max_items=80, update_rapport=False)
                 return gen_list
             update_json_file(general_memory_file, [], _manual_gen)
             await message.channel.send(f"🌐 Saved shared general fact: `{format_fact_for_display(safe_f, include_badge=True)}`")
@@ -1743,7 +1810,7 @@ async def handle_bot_commands(
             def _manual_ltm(ltm_list):
                 if not isinstance(ltm_list, list):
                     ltm_list = []
-                consolidate_and_append_fact(safe_f, ltm_list, max_items=60)
+                consolidate_and_append_fact(safe_f, ltm_list, max_items=60, update_rapport=False)
                 return ltm_list
             update_json_file(long_term_memory_file, [], _manual_ltm)
             await message.channel.send(f"📝 Saved server fact: `{format_fact_for_display(safe_f, include_badge=True)}`")
@@ -1755,7 +1822,10 @@ async def handle_bot_commands(
             removed_count = 0
             def _forget_ltm(ltm_list):
                 nonlocal removed_count
-                kept = [f for f in ltm_list if target_kw not in str(f).lower()]
+                kept = [
+                    f for f in ltm_list
+                    if target_kw not in format_fact_for_display(str(f), include_badge=False).lower()
+                ]
                 removed_count += (len(ltm_list) - len(kept))
                 return kept
             update_json_file(long_term_memory_file, [], _forget_ltm)
@@ -1766,7 +1836,13 @@ async def handle_bot_commands(
                 for u in list(uprof_dict.keys()):
                     if isinstance(uprof_dict[u], list):
                         before = len(uprof_dict[u])
-                        uprof_dict[u] = [f for f in uprof_dict[u] if target_kw not in str(f).lower()]
+                        uprof_dict[u] = [
+                            f for f in uprof_dict[u]
+                            if (
+                                RAPPORT_ENTRY_REGEX.match(str(f).strip())
+                                or target_kw not in format_fact_for_display(str(f), include_badge=False).lower()
+                            )
+                        ]
                         removed_count += (before - len(uprof_dict[u]))
                 return uprof_dict
             update_json_file(user_profiles_file, {}, _forget_uprof)

@@ -7,7 +7,10 @@ import asyncio
 import tempfile
 import unittest
 from io import BytesIO
+from datetime import datetime, timedelta
 from PIL import Image, ImageDraw
+
+_MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Provide a lightweight mock for `discord` when running unit tests in headless CI environments
 if "discord" not in sys.modules:
@@ -54,13 +57,19 @@ class TestCoreAndParsers(unittest.TestCase):
     """Tests Step 1.1 (`core_system.py` EWMA Latency & `text_and_parsers.py` [THOUGHT:], Drift Guard & AST Tools)."""
 
     def test_ewma_latency_tracker_and_failover_ranking(self):
-        core_system.record_model_outcome("completions:ModelSlow", success=True, elapsed_sec=6.5, prompt_tokens=120, completion_tokens=60)
-        core_system.record_model_outcome("completions:ModelFast", success=True, elapsed_sec=0.8, prompt_tokens=100, completion_tokens=50)
-        ranked = core_system.rank_models_by_ewma_latency(["ModelSlow", "ModelFast"], endpoint_label="completions")
-        self.assertEqual(ranked[0], "ModelFast")
-        tel = core_system.get_all_model_telemetry()
-        self.assertIn("completions:ModelFast", tel)
-        self.assertEqual(tel["completions:ModelFast"]["circuit_status"], "CLOSED")
+        try:
+            core_system.record_model_outcome("completions:ModelSlow", success=True, elapsed_sec=6.5, prompt_tokens=120, completion_tokens=60)
+            core_system.record_model_outcome("completions:ModelFast", success=True, elapsed_sec=0.8, prompt_tokens=100, completion_tokens=50)
+            ranked = core_system.rank_models_by_ewma_latency(["ModelSlow", "ModelFast"], endpoint_label="completions")
+            self.assertEqual(ranked[0], "ModelFast")
+            tel = core_system.get_all_model_telemetry()
+            self.assertIn("completions:ModelFast", tel)
+            self.assertEqual(tel["completions:ModelFast"]["circuit_status"], "CLOSED")
+        finally:
+            core_system._MODEL_TELEMETRY_STATE.pop("completions:ModelSlow", None)
+            core_system._MODEL_TELEMETRY_STATE.pop("completions:ModelFast", None)
+            core_system._MODEL_CIRCUIT_STATE.pop("completions:ModelSlow", None)
+            core_system._MODEL_CIRCUIT_STATE.pop("completions:ModelFast", None)
 
     def test_thought_tag_extraction_and_media_rescue(self):
         raw = "[THOUGHT: He is testing my patience, so I will tease him dryly. [IMAGE_GEN: a smug wizard]] *smirks* Clearly you need practice."
@@ -112,17 +121,20 @@ class TestSubconsciousAndMemoryRAG(unittest.TestCase):
         )
 
     def test_salience_ebbinghaus_retention_and_bm25_rag(self):
+        now_dt = datetime.now()
+        old_date = (now_dt - timedelta(days=365)).strftime("%Y-%m-%d")
+        recent_date = (now_dt - timedelta(days=3)).strftime("%Y-%m-%d")
         core_f = subconscious_engine.pack_salience_fact(
-            "Prefers not to be called sweetie", salience=96, category="BOUNDARY", date_str="2025-01-01"
+            "Prefers not to be called sweetie", salience=96, category="BOUNDARY", date_str=old_date
         )
         sit_f = subconscious_engine.pack_salience_fact(
-            "Ate tacos earlier tonight", salience=25, category="SITUATIONAL", date_str="2025-01-01"
+            "Ate tacos earlier tonight", salience=25, category="SITUATIONAL", date_str=old_date
         )
         proj_f = subconscious_engine.pack_salience_fact(
             "Builds a custom workstation PC with a Ryzen CPU and dedicated GPU",
             salience=84,
             category="PROJECT",
-            date_str="2026-11-10",
+            date_str=recent_date,
         )
         # Core/Boundary (S>=90) never decays
         self.assertGreaterEqual(subconscious_engine.compute_ebbinghaus_retention(core_f), 96.0)
@@ -247,9 +259,9 @@ class TestMainBotAndOrchestrator(unittest.TestCase):
         self.assertFalse(ok_fourth)
         self.assertTrue(limiter.quarantined)
 
-        ok_ast, msg = orchestrator.validate_python_file_ast("main_bot.py")
+        ok_ast, msg = orchestrator.validate_python_file_ast(os.path.join(_MODULE_DIR, "main_bot.py"))
         self.assertTrue(ok_ast, msg)
-        self.assertTrue(os.path.exists("web_dashboard.html"))
+        self.assertTrue(os.path.exists(os.path.join(_MODULE_DIR, "web_dashboard.html")))
 
 
 
@@ -344,21 +356,255 @@ class TestMainBotAndOrchestrator(unittest.TestCase):
         self.assertEqual(qwen_price.get("out_per_1m"), 0.55)
         flux_price = orchestrator.MODEL_FINOPS_PRICING.get("FLUX-1-schnell", {})
         self.assertEqual(flux_price.get("per_call"), 0.0020)
-        # 6. Multi-Bot /hub Main Menu Embed builder
-        persp = commands_and_embeds.discover_all_bot_perspectives(
-            "shared_image_cache.json", "uwu bot", "user_profiles.json", "channel_configs.json"
+        # 6. Multi-Bot /hub Main Menu Embed builder (isolated temp directory)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            scache = os.path.join(tmpdir, "shared_image_cache.json")
+            uprof = os.path.join(tmpdir, "user_profiles.json")
+            ccfg = os.path.join(tmpdir, "channel_configs.json")
+            cmem = os.path.join(tmpdir, "chat_memory.json")
+            persp = commands_and_embeds.discover_all_bot_perspectives(
+                scache, "uwu bot", uprof, ccfg
+            )
+            self.assertIn("uwu bot", persp)
+            hub_embed = commands_and_embeds.build_fleet_main_menu_embed(
+                shared_image_cache_file=scache,
+                chat_memory_file=cmem,
+                channel_id=1564803561865355336,
+                channel_name="general",
+                active_bot_name="uwu bot",
+                bot_perspectives=persp,
+                caller_name="Carzen",
+            )
+            self.assertIn("Multi-Agent Server Hub", hub_embed.title)
+
+    def test_empty_completion_detection_and_subconscious_failover(self):
+        from unittest.mock import patch
+
+        class _MockResp:
+            def __init__(self, status_code, body_dict):
+                self.status_code = status_code
+                self._body = body_dict
+                self.content = json.dumps(body_dict).encode("utf-8")
+                self.headers = {"Content-Type": "application/json"}
+
+            def json(self):
+                return self._body
+
+        # 1. post_with_backoff records failure on HTTP 200 with empty message.content (reasoning-only)
+        test_model = "Test/ReasoningOnly-Model"
+        ckey = f"completions:{test_model}"
+        core_system._MODEL_TELEMETRY_STATE.pop(ckey, None)
+        core_system._MODEL_CIRCUIT_STATE.pop(ckey, None)
+        empty_resp = _MockResp(
+            200,
+            {
+                "choices": [{
+                    "message": {"role": "assistant", "content": "", "reasoning_content": "Thinking..."},
+                    "finish_reason": "length",
+                }],
+                "usage": {"prompt_tokens": 500, "completion_tokens": 650},
+            },
         )
-        self.assertIn("uwu bot", persp)
-        hub_embed = commands_and_embeds.build_fleet_main_menu_embed(
-            shared_image_cache_file="shared_image_cache.json",
-            chat_memory_file="chat_memory.json",
-            channel_id=1564803561865355336,
-            channel_name="general",
-            active_bot_name="uwu bot",
-            bot_perspectives=persp,
-            caller_name="Carzen",
-        )
-        self.assertIn("Multi-Agent Server Hub", hub_embed.title)
+
+        class _FakeSession:
+            def post(self, *args, **kwargs):
+                return empty_resp
+
+        with patch.object(core_system, "get_http_session", return_value=_FakeSession()):
+            res = asyncio.run(
+                core_system.post_with_backoff(
+                    "https://api.deepinfra.com/v1/openai/chat/completions",
+                    headers={"Authorization": "Bearer test"},
+                    json_payload={"model": test_model, "messages": [{"role": "user", "content": "hi"}]},
+                    max_retries=1,
+                    bot_name="TestBot",
+                )
+            )
+        self.assertIsNotNone(res)
+        tel = core_system.get_all_model_telemetry().get(ckey, {})
+        self.assertEqual(tel.get("failures"), 1)
+        self.assertEqual(tel.get("completion_tokens"), 650)
+        core_system._MODEL_TELEMETRY_STATE.pop(ckey, None)
+        core_system._MODEL_CIRCUIT_STATE.pop(ckey, None)
+
+        # 2. run_subconscious_cognitive_turn disables Qwen3 thinking and fails over on 0-char output
+        seen_payloads = []
+        valid_sub_json = json.dumps({
+            "user_facts": [], "server_lore": [], "general_facts": [], "rapport_updates": [],
+            "room_state": {
+                "active_topic": "image requests", "room_vibe": "playful",
+                "conversational_pace": "normal", "pace_guidance": "keep it punchy",
+                "exhausted_jokes": [], "semantic_tags": ["art"], "active_props": [], "open_hook": "",
+            },
+            "bot_state": {"mood": "Amused", "inner_thought": "Make the lawn chair majestic.", "arc_note": ""},
+        })
+
+        async def _fake_post(url, headers, json_payload, **kwargs):
+            seen_payloads.append(json_payload)
+            if len(seen_payloads) == 1:
+                return empty_resp
+            return _MockResp(
+                200,
+                {
+                    "choices": [{"message": {"role": "assistant", "content": valid_sub_json}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 400, "completion_tokens": 110},
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            scache = os.path.join(tmpdir, "shared_image_cache.json")
+            with patch.object(subconscious_engine, "post_with_backoff", side_effect=_fake_post), \
+                 patch.object(subconscious_engine, "rank_models_by_ewma_latency", side_effect=lambda models, ep: list(models)), \
+                 patch.object(subconscious_engine, "is_model_circuit_open", return_value=False):
+                out = asyncio.run(
+                    subconscious_engine.run_subconscious_cognitive_turn(
+                        channel_id=12345,
+                        trigger_message_id=99999,
+                        speaker_name="Sam",
+                        user_message="draw a lawn chair in space",
+                        bot_reply_text="Hehehe alright here you go!",
+                        my_bot_name="Peter Griffin",
+                        raw_history=[{"role": "user", "author_name": "Sam", "content": "draw a lawn chair in space"}],
+                        user_profiles_file=os.path.join(tmpdir, "uprof.json"),
+                        long_term_memory_file=os.path.join(tmpdir, "ltm.json"),
+                        general_knowledge_file=os.path.join(tmpdir, "gk.json"),
+                        shared_cache_file=scache,
+                        api_key="test-key",
+                        api_url="https://api.deepinfra.com/v1/openai/chat/completions",
+                    )
+                )
+            self.assertEqual(out.get("status"), "ok")
+            self.assertEqual(len(seen_payloads), 2)
+            self.assertEqual(seen_payloads[0]["model"], "Qwen/Qwen3-30B-A3B")
+            self.assertEqual(seen_payloads[0].get("reasoning_effort"), "none")
+            self.assertEqual(seen_payloads[0].get("response_format"), {"type": "json_object"})
+            self.assertIn("/no_think", seen_payloads[0]["messages"][1]["content"])
+            self.assertEqual(seen_payloads[1]["model"], "Qwen/Qwen2.5-72B-Instruct")
+            self.assertNotIn("reasoning_effort", seen_payloads[1])
+            saved_cache = core_system.load_json_file(scache, {})
+            self.assertEqual(saved_cache["_room_state"][12345]["active_topic"], "image requests")
+
+
+    def test_audit_fixes_parsers_and_ssrf(self):
+        # 1. text_and_parsers: negative temperature, ReDoS safety, multi-colon, Warning:, code blocks
+        neg_grounding = text_and_parsers.evaluate_deterministic_grounding_tools("convert -40°F to C")
+        self.assertIn("-40°F = -40.0°C", neg_grounding)
+
+        redos_input = '"wait" ' + ("." * 40) + " lol"
+        t0 = time.monotonic()
+        _ = text_and_parsers.clean_and_compact_reply(redos_input)
+        self.assertLess(time.monotonic() - t0, 0.2)
+
+        multi_colon = "Here is the fix: edit config.py: line 5"
+        self.assertEqual(text_and_parsers.clean_and_compact_reply(multi_colon), multi_colon)
+
+        warning_line = "Warning: Do not delete the virtual environment."
+        self.assertEqual(text_and_parsers.clean_and_compact_reply(warning_line), warning_line)
+
+        code_reply = "*smiles* Try this:\n```python\narr = [1, 2]\nval = arr[index]\n    print(val)\n```"
+        cleaned_code = text_and_parsers.clean_and_compact_reply(code_reply)
+        self.assertIn("arr[index]", cleaned_code)
+        self.assertIn("    print(val)", cleaned_code)
+
+        # 2. media_engine: SSRF protection blocks loopback & link-local URLs
+        self.assertEqual(asyncio.run(media_engine.safe_download_url_bytes("http://127.0.0.1:8765/api/status.png")), (None, ""))
+        self.assertEqual(asyncio.run(media_engine.safe_download_url_bytes("http://169.254.169.254/latest.png")), (None, ""))
+
+    def test_audit_fixes_ai_services(self):
+        from unittest.mock import patch
+
+        class _MockWhisperResp:
+            def __init__(self, status_code, body_dict):
+                self.status_code = status_code
+                self._body = body_dict
+            def json(self):
+                return self._body
+
+        class _FakeSttSession:
+            def post(self, *args, **kwargs):
+                return _MockWhisperResp(200, {"text": "  hello   voice note  "})
+
+        stt_key = "transcriptions:openai/whisper-large-v3-turbo"
+        core_system._MODEL_TELEMETRY_STATE.pop(stt_key, None)
+        core_system._MODEL_CIRCUIT_STATE.pop(stt_key, None)
+        try:
+            with patch.object(ai_services, "get_http_session", return_value=_FakeSttSession()):
+                transcript = asyncio.run(
+                    ai_services.transcribe_voice_attachment(
+                        b"OggS" + b"\x00" * 200,
+                        filename="/tmp/voice_note.ogg",
+                        api_key="test-key",
+                        bot_name="TestBot",
+                    )
+                )
+            self.assertEqual(transcript, "hello voice note")
+        finally:
+            core_system._MODEL_TELEMETRY_STATE.pop(stt_key, None)
+            core_system._MODEL_CIRCUIT_STATE.pop(stt_key, None)
+
+        class _MockChatResp:
+            def __init__(self, status_code, content):
+                self.status_code = status_code
+                self._body = {"choices": [{"message": {"role": "assistant", "content": content}}]}
+            def json(self):
+                return self._body
+
+        seen_emoji_payloads = []
+        async def _fake_emoji_post(url, headers, json_payload, **kwargs):
+            seen_emoji_payloads.append(json_payload)
+            if len(seen_emoji_payloads) == 1:
+                return _MockChatResp(200, "")
+            return _MockChatResp(200, '{"emojis": ["🔥", "👍", "✨"]}')
+
+        with patch.object(ai_services, "post_with_backoff", side_effect=_fake_emoji_post), \
+             patch.object(ai_services, "is_model_circuit_open", return_value=False), \
+             patch.object(ai_services, "rank_models_by_ewma_latency", side_effect=lambda models, ep: list(models)):
+            emojis = asyncio.run(
+                ai_services.get_contextual_emojis(
+                    api_key="test-key",
+                    text="sick build!",
+                    image_bytes=None,
+                    server_custom_emojis=[],
+                    personality_prompt="Cool bot",
+                    api_url="https://api.deepinfra.com/v1/openai/chat/completions",
+                    model="Qwen/Qwen3-30B-A3B",
+                    chat_history=[],
+                    emoji_context_length=4,
+                    bot_name="TestBot",
+                    other_bot_keywords=set(),
+                )
+            )
+        self.assertEqual(emojis, ["🔥", "👍", "✨"])
+        self.assertEqual(len(seen_emoji_payloads), 2)
+        self.assertEqual(seen_emoji_payloads[0].get("reasoning_effort"), "none")
+
+        img = Image.new("RGB", (64, 64), (100, 150, 200))
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        test_png = buf.getvalue()
+        ai_services._VISION_HASH_CACHE.clear()
+        ai_services._VISION_DHASH_CACHE.clear()
+
+        seen_vision_models = []
+        async def _fake_vision_post(url, headers, json_payload, **kwargs):
+            seen_vision_models.append(json_payload["model"])
+            if len(seen_vision_models) == 1:
+                return _MockChatResp(200, "")
+            return _MockChatResp(200, "A blue square icon.")
+
+        with patch.object(ai_services, "post_with_backoff", side_effect=_fake_vision_post), \
+             patch.object(ai_services, "is_model_circuit_open", return_value=False), \
+             patch.object(ai_services, "rank_models_by_ewma_latency", side_effect=lambda models, ep: list(models)):
+            desc = asyncio.run(
+                ai_services.summarize_image_for_memory(
+                    test_png,
+                    api_key="test-key",
+                    vision_model="Primary/Vision-Model",
+                    api_url="https://api.deepinfra.com/v1/openai/chat/completions",
+                )
+            )
+        self.assertEqual(desc, "[Attached Media Description: A blue square icon.]")
+        self.assertGreaterEqual(len(seen_vision_models), 2)
 
 
 if __name__ == "__main__":

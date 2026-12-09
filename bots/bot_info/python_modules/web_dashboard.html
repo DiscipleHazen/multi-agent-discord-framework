@@ -698,13 +698,13 @@
   </header>
 
   <nav class="nav-tabs">
-    <button class="tab-btn active" onclick="switchTab('overview')">Fleet & FinOps</button>
-    <button class="tab-btn" onclick="switchTab('social')">Social Graph</button>
-    <button class="tab-btn" onclick="switchTab('xray')">Subconscious X-Ray</button>
-    <button class="tab-btn" onclick="switchTab('memory')">Memory Salience</button>
-    <button class="tab-btn" onclick="switchTab('tuning')">Channel & Director</button>
-    <button class="tab-btn" onclick="switchTab('studio')">Bot Studio</button>
-    <button class="tab-btn" onclick="switchTab('env')">API Keys & .env</button>
+    <button class="tab-btn active" onclick="switchTab('overview', this)">Fleet & FinOps</button>
+    <button class="tab-btn" onclick="switchTab('social', this)">Social Graph</button>
+    <button class="tab-btn" onclick="switchTab('xray', this)">Subconscious X-Ray</button>
+    <button class="tab-btn" onclick="switchTab('memory', this)">Memory Salience</button>
+    <button class="tab-btn" onclick="switchTab('tuning', this)">Channel & Director</button>
+    <button class="tab-btn" onclick="switchTab('studio', this)">Bot Studio</button>
+    <button class="tab-btn" onclick="switchTab('env', this)">API Keys & .env</button>
   </nav>
 
   <main>
@@ -1159,19 +1159,38 @@
       setAestheticTheme(saved);
     })();
 
+    function escapeHtml(val) {
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    let toastTimer = null;
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
       el.style.display = 'block';
-      setTimeout(() => { el.style.display = 'none'; }, 3200);
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.style.display = 'none'; toastTimer = null; }, 3200);
     }
 
-    function switchTab(tabId) {
+    let socialRafId = null;
+    function scheduleSocialPhysics() {
+      if (socialRafId !== null) {
+        cancelAnimationFrame(socialRafId);
+      }
+      socialRafId = requestAnimationFrame(stepSocialPhysics);
+    }
+
+    function switchTab(tabId, btnEl) {
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
       document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
-      event.currentTarget.classList.add('active');
+      if (btnEl) btnEl.classList.add('active');
       document.getElementById('tab-' + tabId).classList.add('active');
-      if (tabId === 'social') requestAnimationFrame(stepSocialPhysics);
+      if (tabId === 'social') scheduleSocialPhysics();
     }
 
     // Extract magic-link ?token=... from URL on load and persist in localStorage
@@ -1196,7 +1215,7 @@
     async function togglePublicTunnel() {
       const btn = document.getElementById('tunnelBtn');
       if (btn) btn.textContent = 'STARTING TUNNEL...';
-      showToast('Starting zero-install HTTPS tunnel (via built-in SSH)...');
+      showToast('Starting public HTTPS tunnel...');
       const r = await apiPost('/api/tunnel/toggle', { action: 'toggle' });
       if (r && r.public_url) {
         currentMagicTunnelUrl = r.magic_url || r.public_url;
@@ -1266,14 +1285,16 @@
       }
     }
 
-    async function mutateMemoryRow(store, owner, index, op, currentText, sal, cat) {
+    async function mutateMemoryRow(store, sourceFile, owner, index, op, currentText, sal, cat) {
       let text = currentText;
       if (op === 'edit') {
         const edited = prompt('Edit memory fact (Zero-PII Firewall active):', currentText);
         if (!edited || edited.trim() === currentText) return;
         text = edited.trim();
       }
-      const r = await apiPost('/api/memory/mutate', { store, owner, index, op, text, salience: sal, category: cat });
+      const r = await apiPost('/api/memory/mutate', {
+        store, source_file: sourceFile || '', owner, index, op, text, salience: sal, category: cat
+      });
       if (r) showToast(`✅ Memory ${op} complete`);
     }
 
@@ -1518,24 +1539,24 @@
         grid.innerHTML = bots.map(b => `
           <div class="bot-card">
             <div class="bot-header">
-              <strong>${b.name} <span style="color:var(--text-muted);font-weight:400;font-size:11.5px;">(${b.script})</span></strong>
-              <span class="badge ${b.status}">${b.status}</span>
+              <strong>${escapeHtml(b.name)} <span style="color:var(--text-muted);font-weight:400;font-size:11.5px;">(${escapeHtml(b.script)})</span></strong>
+              <span class="badge ${escapeHtml(b.status)}">${escapeHtml(b.status)}</span>
             </div>
             <div class="metrics-row">
-              <div><div class="kpi-label">PID</div><strong>${b.pid || '—'}</strong></div>
-              <div><div class="kpi-label">RAM</div><strong>${b.ram_mb || 0} MB</strong></div>
-              <div><div class="kpi-label">CPU</div><strong>${b.cpu_percent || 0}%</strong></div>
-              <div><div class="kpi-label">WS Ping</div><strong>${b.ws_latency_ms || 0} ms</strong></div>
+              <div><div class="kpi-label">PID</div><strong>${escapeHtml(b.pid || '—')}</strong></div>
+              <div><div class="kpi-label">RAM</div><strong>${escapeHtml(b.ram_mb || 0)} MB</strong></div>
+              <div><div class="kpi-label">CPU</div><strong>${escapeHtml(b.cpu_percent || 0)}%</strong></div>
+              <div><div class="kpi-label">WS Ping</div><strong>${escapeHtml(b.ws_latency_ms || 0)} ms</strong></div>
             </div>
             <div style="font-size:11.5px;color:var(--text-muted);display:flex;justify-content:space-between;">
               <span>Uptime: ${Math.floor((b.uptime_sec || 0) / 60)}m ${(b.uptime_sec || 0) % 60}s</span>
-              <span>Restarts: ${b.restarts || 0} • Bucket: ${b.tokens_remaining ?? 4.0}/4.0</span>
+              <span>Restarts: ${escapeHtml(b.restarts || 0)} • Bucket: ${escapeHtml(b.tokens_remaining ?? 4.0)}/4.0</span>
             </div>
             <div class="btn-row">
-              <button class="btn btn-success" onclick="botAction('${b.name}', 'start')">▶ Start</button>
-              <button class="btn" onclick="botAction('${b.name}', 'restart')">🔄 Restart</button>
-              <button class="btn btn-danger" onclick="botAction('${b.name}', 'stop')">⏹ Stop</button>
-              ${b.quarantined ? `<button class="btn btn-primary" onclick="botAction('${b.name}', 'unquarantine')">🔓 Unquarantine</button>` : ''}
+              <button class="btn btn-success" data-bot="${escapeHtml(b.name)}" data-action="start" onclick="botAction(this.dataset.bot, this.dataset.action)">▶ Start</button>
+              <button class="btn" data-bot="${escapeHtml(b.name)}" data-action="restart" onclick="botAction(this.dataset.bot, this.dataset.action)">🔄 Restart</button>
+              <button class="btn btn-danger" data-bot="${escapeHtml(b.name)}" data-action="stop" onclick="botAction(this.dataset.bot, this.dataset.action)">⏹ Stop</button>
+              ${b.quarantined ? `<button class="btn btn-primary" data-bot="${escapeHtml(b.name)}" data-action="unquarantine" onclick="botAction(this.dataset.bot, this.dataset.action)">🔓 Unquarantine</button>` : ''}
             </div>
           </div>
         `).join('');
@@ -1546,8 +1567,8 @@
       const models = fin.models || [];
       mBody.innerHTML = models.length ? models.map(m => `
         <tr>
-          <td><code>${m.model_key}</code></td>
-          <td><span class="badge ${m.circuit_status}">${m.circuit_status}</span></td>
+          <td><code>${escapeHtml(m.model_key)}</code></td>
+          <td><span class="badge ${escapeHtml(m.circuit_status)}">${escapeHtml(m.circuit_status)}</span></td>
           <td>${(m.ewma_latency_sec || 0).toFixed(2)}s</td>
           <td>${((m.ewma_error_rate || 0) * 100).toFixed(1)}%</td>
           <td>${m.calls || 0} <span style="color:var(--text-muted);">(${m.failures || 0} err)</span></td>
@@ -1562,12 +1583,12 @@
       xrayBox.innerHTML = xlogs.length ? xlogs.map(x => `
         <div class="xray-card">
           <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-muted);">
-            <span><strong>${x.bot || 'Bot'}</strong> replying to <strong>${x.speaker || 'User'}</strong> (${getChannelLabel(x.channel_id || 0)})</span>
-            <span>Mood: <strong style="color:var(--emerald);">${x.mood || 'Steady'}</strong> • +${x.facts_learned || 0} facts</span>
+            <span><strong>${escapeHtml(x.bot || 'Bot')}</strong> replying to <strong>${escapeHtml(x.speaker || 'User')}</strong> (${escapeHtml(getChannelLabel(x.channel_id || 0))})</span>
+            <span>Mood: <strong style="color:var(--emerald);">${escapeHtml(x.mood || 'Steady')}</strong> • +${Number(x.facts_learned || 0)} facts</span>
           </div>
-          ${x.thought ? `<div class="thought-bubble">💭 [THOUGHT]: "${x.thought}"</div>` : ''}
+          ${x.thought ? `<div class="thought-bubble">💭 [THOUGHT]: "${escapeHtml(x.thought)}"</div>` : ''}
           <div style="margin-top:5px;font-size:12px;">
-            <strong>Topic:</strong> ${x.active_topic || 'General chat'} &nbsp;|&nbsp; <strong>Vibe:</strong> ${x.room_vibe || 'Normal'}
+            <strong>Topic:</strong> ${escapeHtml(x.active_topic || 'General chat')} &nbsp;|&nbsp; <strong>Vibe:</strong> ${escapeHtml(x.room_vibe || 'Normal')}
           </div>
         </div>
       `).join('') : `<div style="color:var(--text-muted);">No subconscious turns logged yet. Chat with a bot in Discord to stream live [THOUGHT:] subtext!</div>`;
@@ -1581,11 +1602,11 @@
         const hook = rs.open_hook ? `${rs.open_hook.speaker}: "${rs.open_hook.hook}"` : 'None';
         return `
           <div style="background:#161f30;padding:10px;border-radius:6px;margin-bottom:8px;border:1px solid var(--border);">
-            <div><strong>${getChannelLabel(ck)}</strong> <span class="channel-id-sub">${ck}</span> — Pace: <code>${rs.conversational_pace || 'normal'}</code></div>
-            <div>• <strong>Active Topic:</strong> ${rs.active_topic || '—'} | <strong>Vibe:</strong> ${rs.room_vibe || '—'}</div>
-            <div>• <strong>Room Props (5-Turn TTL):</strong> ${props}</div>
-            <div>• <strong>Unfinished Hook:</strong> ${hook}</div>
-            <div>• <strong>RAG Semantic Tags:</strong> ${(rs.semantic_tags || []).join(', ') || '—'}</div>
+            <div><strong>${escapeHtml(getChannelLabel(ck))}</strong> <span class="channel-id-sub">${escapeHtml(ck)}</span> — Pace: <code>${escapeHtml(rs.conversational_pace || 'normal')}</code></div>
+            <div>• <strong>Active Topic:</strong> ${escapeHtml(rs.active_topic || '—')} | <strong>Vibe:</strong> ${escapeHtml(rs.room_vibe || '—')}</div>
+            <div>• <strong>Room Props (5-Turn TTL):</strong> ${escapeHtml(props)}</div>
+            <div>• <strong>Unfinished Hook:</strong> ${escapeHtml(hook)}</div>
+            <div>• <strong>RAG Semantic Tags:</strong> ${escapeHtml((rs.semantic_tags || []).join(', ') || '—')}</div>
           </div>
         `;
       }).join('') : `<div style="color:var(--text-muted);">No active room blackboards yet.</div>`;
@@ -1598,8 +1619,8 @@
       });
       epBox.innerHTML = epEntries.length ? epEntries.slice(-8).reverse().map(e => `
         <div style="padding:7px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
-          <strong>🔖 ${e.title || 'Session'}</strong> <span style="color:var(--text-muted);font-size:11px;">(${e.date || ''} • Ch ${e.ck})</span>
-          <div style="color:#d1d5db;font-size:12px;">${e.summary || ''}</div>
+          <strong>🔖 ${escapeHtml(e.title || 'Session')}</strong> <span style="color:var(--text-muted);font-size:11px;">(${escapeHtml(e.date || '')} • Ch ${escapeHtml(e.ck)})</span>
+          <div style="color:#d1d5db;font-size:12px;">${escapeHtml(e.summary || '')}</div>
         </div>
       `).join('') : `<div style="color:var(--text-muted);">No episodic chapters archived yet.</div>`;
 
@@ -1619,7 +1640,7 @@
       if (studioSel) {
         const prevVal = studioSel.value;
         const botOpts = `<option value="">-- Select Bot to Edit --</option>` +
-          bots.map(b => `<option value="${b.name}">${b.name} (${b.script})</option>`).join('');
+          bots.map(b => `<option value="${escapeHtml(b.name)}">${escapeHtml(b.name)} (${escapeHtml(b.script)})</option>`).join('');
         if (studioSel.innerHTML !== botOpts) {
           studioSel.innerHTML = botOpts;
           if (prevVal) studioSel.value = prevVal;
@@ -1640,10 +1661,10 @@
         const eKeys = envSum.keys || [];
         envTbody.innerHTML = eKeys.length ? eKeys.map(item => `
           <tr>
-            <td><code>${item.key}</code></td>
-            <td style="font-family:monospace;color:var(--emerald);">${item.masked}</td>
+            <td><code>${escapeHtml(item.key)}</code></td>
+            <td style="font-family:monospace;color:var(--emerald);">${escapeHtml(item.masked)}</td>
             <td>
-              <button class="btn" onclick="document.getElementById('envKeyPreset').value='__CUSTOM__';document.getElementById('envKeyName').value='${item.key}';document.getElementById('envKeyValue').focus();">✏️ Update</button>
+              <button class="btn" data-env-key="${escapeHtml(item.key)}" onclick="document.getElementById('envKeyPreset').value='__CUSTOM__';document.getElementById('envKeyName').value=this.dataset.envKey;document.getElementById('envKeyValue').focus();">✏️ Update</button>
             </td>
           </tr>
         `).join('') : `<tr><td colspan="3" style="color:var(--text-muted);">No keys in bot_info/.env yet.</td></tr>`;
@@ -1661,8 +1682,8 @@
           bots.map(b => ({ name: b.name, label: `🤖 ${b.name}` }))
         );
         pillBar.innerHTML = allItems.map(item => `
-          <button type="button" class="bot-pill-chip ${selectedTuningBot === item.name ? 'active' : ''}" onclick="selectTuningBot('${item.name}')">
-            ${item.label}
+          <button type="button" class="bot-pill-chip ${selectedTuningBot === item.name ? 'active' : ''}" data-bot="${escapeHtml(item.name)}" onclick="selectTuningBot(this.dataset.bot)">
+            ${escapeHtml(item.label)}
           </button>
         `).join('');
       }
@@ -1681,7 +1702,7 @@
           allChIds.map(cid => {
             const d = dir[cid] || {};
             const topicHint = d.topic ? ` • ${d.topic}` : '';
-            return `<option value="${cid}">${getChannelLabel(cid)}${topicHint} [${cid}]</option>`;
+            return `<option value="${escapeHtml(cid)}">${escapeHtml(getChannelLabel(cid) + topicHint)} [${escapeHtml(cid)}]</option>`;
           }).join('');
         if (tunePicker.innerHTML !== optsHtml) {
           tunePicker.innerHTML = optsHtml;
@@ -1693,7 +1714,7 @@
       if (dirPicker) {
         const curDir = dirPicker.value;
         const dirHtml = `<option value="0">🌐 Global Default (0)</option>` +
-          allChIds.map(cid => `<option value="${cid}">${getChannelLabel(cid)} [${cid}]</option>`).join('');
+          allChIds.map(cid => `<option value="${escapeHtml(cid)}">${escapeHtml(getChannelLabel(cid))} [${escapeHtml(cid)}]</option>`).join('');
         if (dirPicker.innerHTML !== dirHtml) {
           dirPicker.innerHTML = dirHtml;
           if (curDir) dirPicker.value = curDir;
@@ -1708,7 +1729,7 @@
         const c = cfgMap[cid] || {};
         const d = dir[cid] || {};
         const chLabel = getChannelLabel(cid);
-        const topicBadge = d.topic ? `<span class="badge BACKOFF" style="font-size:10.5px;">Topic: ${d.topic}</span>` : '';
+        const topicBadge = d.topic ? `<span class="badge BACKOFF" style="font-size:10.5px;">Topic: ${escapeHtml(d.topic)}</span>` : '';
         const targetLabel = selectedTuningBot === '__ALL__' ? 'All Bots' : selectedTuningBot;
 
         // When viewing __ALL__, show a quick per-bot status strip so you can see which bots are enabled/disabled in this channel!
@@ -1721,7 +1742,7 @@
               const bRo = !!bc.react_only;
               const col = !bEn ? 'var(--crimson)' : (bRo ? 'var(--amber)' : 'var(--emerald)');
               const stTxt = !bEn ? 'Disabled' : (bRo ? 'ReactOnly' : 'Active');
-              return `<span style="background:var(--bg-input);border:1px solid var(--border);padding:2px 8px;border-radius:4px;cursor:pointer;" onclick="selectTuningBot('${b.name}')" title="Click to configure ${b.name} in ${chLabel}">🤖 <strong>${b.name}:</strong> <span style="color:${col};font-weight:700;">${stTxt}</span> (T=${bc.temperature ?? 0.78})</span>`;
+              return `<span style="background:var(--bg-input);border:1px solid var(--border);padding:2px 8px;border-radius:4px;cursor:pointer;" data-bot="${escapeHtml(b.name)}" onclick="selectTuningBot(this.dataset.bot)" title="Click to configure ${escapeHtml(b.name)} in ${escapeHtml(chLabel)}">🤖 <strong>${escapeHtml(b.name)}:</strong> <span style="color:${col};font-weight:700;">${stTxt}</span> (T=${escapeHtml(bc.temperature ?? 0.78)})</span>`;
             }).join('') + `</div>`;
         }
 
@@ -1730,24 +1751,24 @@
             <div class="channel-card-top">
               <div>
                 <div class="channel-name-badge">
-                  <span>💬 ${chLabel}</span>
-                  <span class="channel-id-sub">ID: ${cid}</span>
+                  <span>💬 ${escapeHtml(chLabel)}</span>
+                  <span class="channel-id-sub">ID: ${escapeHtml(cid)}</span>
                   ${topicBadge}
                 </div>
                 <div style="color:var(--text-muted);font-size:12px;margin-top:4px;">
-                  <strong>[${targetLabel}]</strong> Temp=<code>${c.temperature ?? 0.78}</code> | Chime=<code>${c.resp_chance ?? 0.05}</code> | Emoji=<code>${c.emoji_chance ?? 0.45}</code> | Idle=<code>${c.random_interval ?? 0}m</code>
+                  <strong>[${escapeHtml(targetLabel)}]</strong> Temp=<code>${escapeHtml(c.temperature ?? 0.78)}</code> | Chime=<code>${escapeHtml(c.resp_chance ?? 0.05)}</code> | Emoji=<code>${escapeHtml(c.emoji_chance ?? 0.45)}</code> | Idle=<code>${escapeHtml(c.random_interval ?? 0)}m</code>
                 </div>
               </div>
-              <button class="btn btn-ghost" onclick="loadChannelIntoSliders('${cid}')">🎯 Load into Sliders</button>
+              <button class="btn btn-ghost" data-ch-id="${escapeHtml(cid)}" onclick="loadChannelIntoSliders(this.dataset.chId)">🎯 Load into Sliders</button>
             </div>
             ${perBotStrip}
             <div class="btn-row">
-              <button class="btn ${c.enabled !== false ? 'btn-success' : 'btn-danger'}" onclick="toggleChannelFlag('${cid}', 'enabled', ${c.enabled !== false})">${c.enabled !== false ? '🟢 Enabled' : '🔇 Disabled'}</button>
-              <button class="btn ${c.react_only ? 'btn-primary' : ''}" onclick="toggleChannelFlag('${cid}', 'react_only', ${!!c.react_only})">🤐 ReactOnly: ${!!c.react_only}</button>
-              <button class="btn" onclick="toggleChannelFlag('${cid}', 'enable_image', ${c.enable_image !== false})">🎨 Image/Meme: ${c.enable_image !== false}</button>
-              <button class="btn" onclick="toggleChannelFlag('${cid}', 'enable_voice', ${c.enable_voice !== false})">🔊 Voice: ${c.enable_voice !== false}</button>
-              <button class="btn" onclick="toggleChannelFlag('${cid}', 'enable_vision', ${c.enable_vision !== false})">👁️ Vision: ${c.enable_vision !== false}</button>
-              <button class="btn" onclick="toggleChannelFlag('${cid}', 'enable_gifs', ${c.enable_gifs !== false})">🎞️ GIFs: ${c.enable_gifs !== false}</button>
+              <button class="btn ${c.enabled !== false ? 'btn-success' : 'btn-danger'}" data-ch-id="${escapeHtml(cid)}" onclick="toggleChannelFlag(this.dataset.chId, 'enabled', ${c.enabled !== false})">${c.enabled !== false ? '🟢 Enabled' : '🔇 Disabled'}</button>
+              <button class="btn ${c.react_only ? 'btn-primary' : ''}" data-ch-id="${escapeHtml(cid)}" onclick="toggleChannelFlag(this.dataset.chId, 'react_only', ${!!c.react_only})">🤐 ReactOnly: ${!!c.react_only}</button>
+              <button class="btn" data-ch-id="${escapeHtml(cid)}" onclick="toggleChannelFlag(this.dataset.chId, 'enable_image', ${c.enable_image !== false})">🎨 Image/Meme: ${c.enable_image !== false}</button>
+              <button class="btn" data-ch-id="${escapeHtml(cid)}" onclick="toggleChannelFlag(this.dataset.chId, 'enable_voice', ${c.enable_voice !== false})">🔊 Voice: ${c.enable_voice !== false}</button>
+              <button class="btn" data-ch-id="${escapeHtml(cid)}" onclick="toggleChannelFlag(this.dataset.chId, 'enable_vision', ${c.enable_vision !== false})">👁️ Vision: ${c.enable_vision !== false}</button>
+              <button class="btn" data-ch-id="${escapeHtml(cid)}" onclick="toggleChannelFlag(this.dataset.chId, 'enable_gifs', ${c.enable_gifs !== false})">🎞️ GIFs: ${c.enable_gifs !== false}</button>
             </div>
           </div>
         `;
@@ -1764,27 +1785,41 @@
       });
       const tbody = document.getElementById('memoryTableBody');
       tbody.innerHTML = rows.length ? rows.map(r => {
-        const safeTxt = (r.text || '').replace(/'/g, "\\'");
+        const retPct = Math.min(100, Number(r.retention_pct) || 0);
         return `
           <tr>
-            <td><strong>${r.owner}</strong><br/><span style="font-size:10.5px;color:var(--text-muted);">${r.store}</span></td>
-            <td><span class="badge ${r.salience >= 90 ? 'RUNNING' : 'BACKOFF'}">S:${r.salience} • ${r.category}</span></td>
+            <td><strong>${escapeHtml(r.owner)}</strong><br/><span style="font-size:10.5px;color:var(--text-muted);">${escapeHtml(r.source_file || r.store)}</span></td>
+            <td><span class="badge ${r.salience >= 90 ? 'RUNNING' : 'BACKOFF'}">S:${Number(r.salience)} • ${escapeHtml(r.category)}</span></td>
             <td>
-              <div class="ret-bar"><div class="ret-fill" style="width:${Math.min(100, r.retention_pct)}%"></div></div>
-              <span>${r.retention_pct}%</span>
+              <div class="ret-bar"><div class="ret-fill" style="width:${retPct}%"></div></div>
+              <span>${retPct}%</span>
             </td>
-            <td>${r.text}</td>
-            <td style="font-size:11px;color:var(--text-muted);">${r.date}<br/>Recalls: ${r.recalls}</td>
+            <td>${escapeHtml(r.text)}</td>
+            <td style="font-size:11px;color:var(--text-muted);">${escapeHtml(r.date)}<br/>Recalls: ${Number(r.recalls || 0)}</td>
             <td>
               <div class="btn-row">
-                <button class="btn" title="Pin as Core Identity (S:98)" onclick="mutateMemoryRow('${r.store}', '${r.owner}', ${r.index}, 'pin', '${safeTxt}', 98, 'CORE')">📌 Pin</button>
-                <button class="btn" onclick="mutateMemoryRow('${r.store}', '${r.owner}', ${r.index}, 'edit', '${safeTxt}', ${r.salience}, '${r.category}')">✏️</button>
-                <button class="btn btn-danger" onclick="mutateMemoryRow('${r.store}', '${r.owner}', ${r.index}, 'delete', '', 0, '')">🗑️</button>
+                <button class="btn" title="Pin as Core Identity (S:98)" data-op="pin" data-store="${escapeHtml(r.store)}" data-source-file="${escapeHtml(r.source_file || '')}" data-owner="${escapeHtml(r.owner)}" data-index="${Number(r.index)}" data-text="${escapeHtml(r.text || '')}" data-sal="98" data-cat="CORE" onclick="handleMemBtnClick(this)">📌 Pin</button>
+                <button class="btn" data-op="edit" data-store="${escapeHtml(r.store)}" data-source-file="${escapeHtml(r.source_file || '')}" data-owner="${escapeHtml(r.owner)}" data-index="${Number(r.index)}" data-text="${escapeHtml(r.text || '')}" data-sal="${Number(r.salience)}" data-cat="${escapeHtml(r.category)}" onclick="handleMemBtnClick(this)">✏️</button>
+                <button class="btn btn-danger" data-op="delete" data-store="${escapeHtml(r.store)}" data-source-file="${escapeHtml(r.source_file || '')}" data-owner="${escapeHtml(r.owner)}" data-index="${Number(r.index)}" data-text="" data-sal="0" data-cat="" onclick="handleMemBtnClick(this)">🗑️</button>
               </div>
             </td>
           </tr>
         `;
       }).join('') : `<tr><td colspan="6" style="color:var(--text-muted);">No matching memories found.</td></tr>`;
+    }
+
+    function handleMemBtnClick(btn) {
+      const d = btn.dataset;
+      mutateMemoryRow(
+        d.store,
+        d.sourceFile,
+        d.owner,
+        parseInt(d.index, 10),
+        d.op,
+        d.text,
+        parseInt(d.sal || '0', 10),
+        d.cat || ''
+      );
     }
 
     function appendConsoleLog(entry) {
@@ -1831,10 +1866,10 @@
         const col = e.weight >= 45 ? 'var(--emerald)' : (e.weight >= 15 ? 'var(--sky)' : (e.weight <= -10 ? 'var(--crimson)' : 'var(--text-muted)'));
         return `
           <tr>
-            <td><strong>${e.source}</strong> ➔ <strong>${e.target}</strong></td>
-            <td style="color:${col};font-weight:700;">${sign}/100</td>
-            <td>${e.tier || ''}<br/><span style="font-size:11px;color:var(--text-muted);">${e.archetype || ''}</span></td>
-            <td style="font-size:11.5px;color:var(--text-muted);">${e.catalyst || '—'}</td>
+            <td><strong>${escapeHtml(e.source)}</strong> ➔ <strong>${escapeHtml(e.target)}</strong></td>
+            <td style="color:${col};font-weight:700;">${escapeHtml(sign)}/100</td>
+            <td>${escapeHtml(e.tier || '')}<br/><span style="font-size:11px;color:var(--text-muted);">${escapeHtml(e.archetype || '')}</span></td>
+            <td style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(e.catalyst || '—')}</td>
           </tr>
         `;
       }).join('') : `<tr><td colspan="4" style="color:var(--text-muted);">No relationship edges logged yet.</td></tr>`;
@@ -1921,7 +1956,9 @@
       });
 
       if (document.getElementById('tab-social').classList.contains('active')) {
-        requestAnimationFrame(stepSocialPhysics);
+        socialRafId = requestAnimationFrame(stepSocialPhysics);
+      } else {
+        socialRafId = null;
       }
     }
 
@@ -1934,13 +1971,14 @@
         for (const n of graphNodes.values()) {
           if (Math.hypot(n.x - mx, n.y - my) <= 22) {
             draggedNode = n;
+            const affStr = n.affinity !== undefined ? (n.affinity > 0 ? '+' + n.affinity : n.affinity) + '/100' : 'Bot Node';
             document.getElementById('nodeInspectorBox').innerHTML = `
               <div style="background:#161f30;padding:10px;border-radius:6px;border:1px solid var(--border);">
-                <div style="font-size:15px;font-weight:700;">${n.type === 'bot' ? '🤖' : '👤'} ${n.label}</div>
-                <div><strong>Disposition Tier:</strong> ${n.tier || 'Neutral'} (${n.affinity !== undefined ? (n.affinity > 0 ? '+' + n.affinity : n.affinity) + '/100' : 'Bot Node'})</div>
-                <div><strong>Archetype:</strong> ${n.archetype || 'Channel Co-Star'}</div>
-                <div><strong>Trend:</strong> ${n.trend || 'Steady'}</div>
-                <div><strong>Recent Catalyst:</strong> ${n.catalyst || 'None logged'}</div>
+                <div style="font-size:15px;font-weight:700;">${n.type === 'bot' ? '🤖' : '👤'} ${escapeHtml(n.label)}</div>
+                <div><strong>Disposition Tier:</strong> ${escapeHtml(n.tier || 'Neutral')} (${escapeHtml(affStr)})</div>
+                <div><strong>Archetype:</strong> ${escapeHtml(n.archetype || 'Channel Co-Star')}</div>
+                <div><strong>Trend:</strong> ${escapeHtml(n.trend || 'Steady')}</div>
+                <div><strong>Recent Catalyst:</strong> ${escapeHtml(n.catalyst || 'None logged')}</div>
               </div>
             `;
             break;

@@ -29,7 +29,8 @@ from config import (
 )
 
 from core_system import (
-    load_json_file, update_json_file, post_with_backoff, sanitize_url,
+    load_json_file, update_json_file, async_load_json_file, async_update_json_file,
+    post_with_backoff, sanitize_url, RETRYABLE_HTTP_STATUSES,
     is_model_circuit_open, rank_models_by_ewma_latency, get_all_model_telemetry
 )
 from text_and_parsers import (
@@ -81,9 +82,38 @@ _TERMINAL_PUNCT_CHARS = (".", "?", "!", "~", '"', "”", "'", "’", ")")
 _TECHNICAL_QUERY_CUE_REGEX = re.compile(
     r"```|\b(?:def\s+\w+|class\s+\w+|import\s+\w+|traceback|syntaxerror|exception|"
     r"compile|segfault|pointer|algorithm|complexity|big[\s\-]?o|sql|regex|dockerfile|"
-    r"asyncio|pthread| shader|calculus|derivative|integral|matrix|eigen|calculate|solve)\b",
+    r"asyncio|pthread|shader|calculus|derivative|integral|matrix|eigen|calculate|solve)\b",
     re.IGNORECASE,
 )
+
+
+def _extract_choice_content(res) -> str:
+    """Safely extracts choices[0].message.content from an HTTP 200 JSON response without IndexError/ValueError."""
+    if res is None or getattr(res, "status_code", None) != 200:
+        return ""
+    try:
+        data = res.json()
+        if not isinstance(data, dict):
+            return ""
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message")
+            if isinstance(msg, dict):
+                content = msg.get("content")
+                return content if isinstance(content, str) else ""
+    except Exception:
+        pass
+    return ""
+
+
+def _get_channel_subdict(parent_dict, ch_id) -> dict:
+    """Reads a channel-keyed sub-dict supporting both int-normalized and str keys."""
+    if not isinstance(parent_dict, dict):
+        return {}
+    val = parent_dict.get(ch_id)
+    if not isinstance(val, dict):
+        val = parent_dict.get(str(ch_id))
+    return val if isinstance(val, dict) else {}
 _BANTER_ROAST_CUE_REGEX = re.compile(
     r"\b(?:roast\b|meme\b|shitpost|skill\s+issue|ratio\b|1v1\b|fight\s+me|bet\s+you\s+can['’]?t|"
     r"banter|joke\b|funny|hilarious|lmao|lmfao)\b",
@@ -231,7 +261,7 @@ async def resolve_reply_context(
     if len(ref_text) > 160:
         ref_text = ref_text[:157] + "..."
 
-    img_cache = load_json_file(shared_image_cache_file, {})
+    img_cache = await async_load_json_file(shared_image_cache_file, {})
     ref_media_desc = img_cache.get(ref_msg.id, "")
     if isinstance(ref_media_desc, str) and ref_media_desc.startswith("PROCESSING"):
         ref_media_desc = ""
@@ -304,6 +334,46 @@ def run_bot(
     extracted_voice_role = default_voice_role
     extracted_voice_style = default_voice_style
 
+    base_runtime_cfg = {
+        "text_model": text_model,
+        "vision_model": vision_model,
+        "image_gen_model": image_gen_model,
+        "voice_model": voice_model,
+        "tts_voice": tts_voice,
+        "temperature": temperature,
+        "top_p": top_p,
+        "output_length": output_length,
+        "context_window": context_window,
+        "emoji_context_length": emoji_context_length,
+        "chance_to_respond": chance_to_respond,
+        "random_emoji_chance": random_emoji_chance,
+        "default_random_interval": default_random_interval,
+        "enable_vision": enable_vision,
+        "enable_gifs": enable_gifs,
+        "enable_image_gen": enable_image_gen,
+        "enable_voice": enable_voice,
+        "keywords": list(keywords) if isinstance(keywords, list) else keywords,
+    }
+
+    def _is_directly_mentioned(msg: discord.Message) -> bool:
+        """True only when this bot is directly @mentioned (excludes @everyone/@here)."""
+        return bool(
+            client.user
+            and any(getattr(u, "id", None) == client.user.id for u in getattr(msg, "mentions", []))
+        )
+
+    def _safe_float(val, default):
+        try:
+            return float(val)
+        except (ValueError, TypeError):
+            return default
+
+    def _safe_int(val, default):
+        try:
+            return int(val)
+        except (ValueError, TypeError):
+            return default
+
     def record_ipc_heartbeat():
         """Writes live process telemetry, PID, WebSocket latency, channel names, and per-bot config paths for orchestrator.py & /hub."""
         if not client.user:
@@ -372,10 +442,10 @@ def run_bot(
         if (now_s - last_status_sync_ts) < 180.0 or not client.user:
             return
         try:
-            scache = load_json_file(shared_image_cache_file, {})
-            ch_k = str(active_channel_id or 0)
-            b_state = scache.get("_bot_internal_state", {}).get(ch_k, {}).get(client.user.display_name, {})
-            r_state = scache.get("_room_state", {}).get(ch_k, {})
+            scache = await async_load_json_file(shared_image_cache_file, {})
+            ch_id_lookup = active_channel_id or 0
+            b_state = _get_channel_subdict(scache.get("_bot_internal_state"), ch_id_lookup).get(client.user.display_name, {})
+            r_state = _get_channel_subdict(scache.get("_room_state"), ch_id_lookup)
             mood_s = str((b_state or {}).get("mood", "") or "").strip()
             topic_s = str((r_state or {}).get("active_topic", "") or "").strip()
             status_parts = [p for p in (mood_s, topic_s) if p]
@@ -422,13 +492,14 @@ def run_bot(
                 bot_name=client.user.display_name,
             )
             if w_res and w_res.status_code == 200:
-                w_reply = w_res.json().get("choices", [{}])[0].get("message", {}).get("content", "")
+                w_reply = _extract_choice_content(w_res)
                 _, w_reply = extract_and_strip_thought_tag(w_reply)
                 _, w_reply = extract_and_strip_voice_msg(w_reply)
                 w_reply = clean_and_compact_reply(w_reply)
                 if w_reply:
                     sent_w = await target_channel.send(w_reply)
-                    upsert_chat_memory_entry(
+                    await asyncio.to_thread(
+                        upsert_chat_memory_entry,
                         chat_memory_file,
                         target_channel.id,
                         {
@@ -450,10 +521,10 @@ def run_bot(
         while not client.is_closed():
             await asyncio.sleep(60)
             try:
-                register_active_bot(shared_image_cache_file, client.user.id, client.user.display_name, keywords)
-                record_ipc_heartbeat()
+                await asyncio.to_thread(register_active_bot, shared_image_cache_file, client.user.id, client.user.display_name, keywords)
+                await asyncio.to_thread(record_ipc_heartbeat)
 
-                conf_data = load_json_file(channel_config_file, {})
+                conf_data = await async_load_json_file(channel_config_file, {})
                 for ch_id_int, conf in conf_data.items():
                     if not isinstance(ch_id_int, int):
                         continue
@@ -514,10 +585,8 @@ def run_bot(
                             dynamic_system["content"] += active_loop_block
 
                         # Check _room_state for active live banter (skip interrupting) or Crown Jewel #5 open_hook
-                        scache_loop = load_json_file(shared_image_cache_file, {})
-                        room_st_loop = scache_loop.get("_room_state", {}).get(str(ch_id_int), {})
-                        if not isinstance(room_st_loop, dict):
-                            room_st_loop = {}
+                        scache_loop = await async_load_json_file(shared_image_cache_file, {})
+                        room_st_loop = _get_channel_subdict(scache_loop.get("_room_state"), ch_id_int)
                         if hist and isinstance(hist[-1].get("timestamp"), (int, float)):
                             if (time.time() - float(hist[-1]["timestamp"])) < 75.0:
                                 # Channel is actively chatting right now; don't interrupt with an idle timer post
@@ -527,12 +596,15 @@ def run_bot(
                         skit_target = None
                         if isinstance(open_hook_info, dict) and open_hook_info.get("hook"):
                             # Clear the open_hook atomically so it is only checked in on once!
-                            def _clear_open_hook(c_data, ck=str(ch_id_int)):
-                                r_m = c_data.get("_room_state", {}).get(ck, {})
-                                if isinstance(r_m, dict):
-                                    r_m.pop("open_hook", None)
+                            def _clear_open_hook(c_data, cid=ch_id_int):
+                                r_map = c_data.get("_room_state", {})
+                                if isinstance(r_map, dict):
+                                    for ck in (cid, str(cid)):
+                                        r_m = r_map.get(ck)
+                                        if isinstance(r_m, dict):
+                                            r_m.pop("open_hook", None)
                                 return c_data
-                            update_json_file(shared_image_cache_file, {}, _clear_open_hook)
+                            await async_update_json_file(shared_image_cache_file, {}, _clear_open_hook)
                             hook_speaker = open_hook_info.get("speaker", "a server member")
                             hook_text = open_hook_info.get("hook", "")
                             loop_directive_text = (
@@ -598,7 +670,7 @@ def run_bot(
                         )
 
                         if res and res.status_code == 200:
-                            reply = res.json().get("choices", [{}])[0].get("message", {}).get("content", "")
+                            reply = _extract_choice_content(res)
                             if reply:
                                 _, reply = extract_and_strip_thought_tag(reply)
                                 _, reply = extract_and_strip_voice_msg(reply)
@@ -650,8 +722,8 @@ def run_bot(
     async def on_ready():
         nonlocal random_loop_started, extracted_voice_role, extracted_voice_style, slash_tree_synced
         print(f"[STARTUP] Bot authenticated as {client.user.display_name} (ID: {client.user.id})")
-        register_active_bot(shared_image_cache_file, client.user.id, client.user.display_name, keywords)
-        record_ipc_heartbeat()
+        await asyncio.to_thread(register_active_bot, shared_image_cache_file, client.user.id, client.user.display_name, keywords)
+        await asyncio.to_thread(record_ipc_heartbeat)
         if hub_cmd_tree is not None and not slash_tree_synced:
             slash_tree_synced = True
             async def _sync_slash_bg():
@@ -683,16 +755,8 @@ def run_bot(
                 return []
             return [f for f in lst if isinstance(f, str) and not is_ephemeral_or_banter_fact(f)]
 
-        def _clean_uprof_dict(d):
-            if not isinstance(d, dict):
-                return {}
-            for u_key in list(d.keys()):
-                if isinstance(d[u_key], list):
-                    d[u_key] = [f for f in d[u_key] if isinstance(f, str) and not is_ephemeral_or_banter_fact(f)]
-            return d
-
-        update_json_file(long_term_memory_file, [], _clean_ltm_list)
-        update_json_file(general_memory_file, [], _clean_ltm_list)
+        await async_update_json_file(long_term_memory_file, [], _clean_ltm_list)
+        await async_update_json_file(general_memory_file, [], _clean_ltm_list)
 
         def _clean_and_seed_uprof(d):
             if not isinstance(d, dict):
@@ -716,7 +780,7 @@ def run_bot(
                         d[canon_ob] = [_format_rapport_entry(seed_sc, "Persona Bond" if seed_sc > 0 else "Comedic Foil", seed_cat)]
             return d
 
-        update_json_file(user_profiles_file, {}, _clean_and_seed_uprof)
+        await async_update_json_file(user_profiles_file, {}, _clean_and_seed_uprof)
 
         if not random_loop_started:
             random_loop_started = True
@@ -796,40 +860,40 @@ def run_bot(
         # CORE EVENT ROUTING (WITH 0ms LIVE RUNTIME CONFIG OVERRIDES)
         # ======================================================================
 
-        scache_rt = load_json_file(shared_image_cache_file, {})
+        scache_rt = await async_load_json_file(shared_image_cache_file, {})
         rt_overrides_map = scache_rt.get("_runtime_bot_overrides", {}) if isinstance(scache_rt.get("_runtime_bot_overrides"), dict) else {}
         my_rt = (
             rt_overrides_map.get(str(client.user.id))
             or rt_overrides_map.get(client.user.display_name.lower())
             or {}
         )
-        if isinstance(my_rt, dict) and my_rt:
-            text_model = str(my_rt.get("text_model", text_model))
-            vision_model = str(my_rt.get("vision_model", vision_model))
-            image_gen_model = str(my_rt.get("image_gen_model", image_gen_model))
-            voice_model = str(my_rt.get("voice_model", voice_model))
-            tts_voice = str(my_rt.get("tts_voice", tts_voice))
-            temperature = float(my_rt.get("temperature", temperature))
-            top_p = float(my_rt.get("top_p", top_p))
-            output_length = int(my_rt.get("output_length", output_length))
-            context_window = int(my_rt.get("context_window", context_window))
-            emoji_context_length = int(my_rt.get("emoji_context_length", emoji_context_length))
-            chance_to_respond = float(my_rt.get("chance_to_respond", chance_to_respond))
-            random_emoji_chance = float(my_rt.get("random_emoji_chance", random_emoji_chance))
-            default_random_interval = int(my_rt.get("default_random_interval", default_random_interval))
-            enable_vision = bool(my_rt.get("enable_vision", enable_vision))
-            enable_gifs = bool(my_rt.get("enable_gifs", enable_gifs))
-            enable_image_gen = bool(my_rt.get("enable_image_gen", enable_image_gen))
-            enable_voice = bool(my_rt.get("enable_voice", enable_voice))
-            if isinstance(my_rt.get("keywords"), list):
-                keywords = my_rt["keywords"]
+        if not isinstance(my_rt, dict):
+            my_rt = {}
+        text_model = str(my_rt.get("text_model") or base_runtime_cfg["text_model"])
+        vision_model = str(my_rt.get("vision_model") or base_runtime_cfg["vision_model"])
+        image_gen_model = str(my_rt.get("image_gen_model") or base_runtime_cfg["image_gen_model"])
+        voice_model = str(my_rt.get("voice_model") or base_runtime_cfg["voice_model"])
+        tts_voice = str(my_rt.get("tts_voice", base_runtime_cfg["tts_voice"]) or "")
+        temperature = _safe_float(my_rt.get("temperature"), base_runtime_cfg["temperature"])
+        top_p = _safe_float(my_rt.get("top_p"), base_runtime_cfg["top_p"])
+        output_length = _safe_int(my_rt.get("output_length"), base_runtime_cfg["output_length"])
+        context_window = _safe_int(my_rt.get("context_window"), base_runtime_cfg["context_window"])
+        emoji_context_length = _safe_int(my_rt.get("emoji_context_length"), base_runtime_cfg["emoji_context_length"])
+        chance_to_respond = _safe_float(my_rt.get("chance_to_respond"), base_runtime_cfg["chance_to_respond"])
+        random_emoji_chance = _safe_float(my_rt.get("random_emoji_chance"), base_runtime_cfg["random_emoji_chance"])
+        default_random_interval = _safe_int(my_rt.get("default_random_interval"), base_runtime_cfg["default_random_interval"])
+        enable_vision = bool(my_rt.get("enable_vision", base_runtime_cfg["enable_vision"]))
+        enable_gifs = bool(my_rt.get("enable_gifs", base_runtime_cfg["enable_gifs"]))
+        enable_image_gen = bool(my_rt.get("enable_image_gen", base_runtime_cfg["enable_image_gen"]))
+        enable_voice = bool(my_rt.get("enable_voice", base_runtime_cfg["enable_voice"]))
+        keywords = my_rt["keywords"] if isinstance(my_rt.get("keywords"), list) else base_runtime_cfg["keywords"]
 
-        conf_map_all = load_json_file(channel_config_file, {})
+        conf_map_all = await async_load_json_file(channel_config_file, {})
         conf = conf_map_all.get(channel_id, conf_map_all.get(str(channel_id), {}))
         if not isinstance(conf, dict):
             conf = {}
         if not conf.get("enabled", True):
-            if client.user.mentioned_in(message):
+            if _is_directly_mentioned(message):
                 try:
                     await message.channel.send(f"*(🔇 {client.user.display_name} is currently disabled in this channel.)*")
                 except Exception:
@@ -879,10 +943,10 @@ def run_bot(
         if not addressed_bot_name and ref_message and getattr(ref_message.author, "bot", False):
             addressed_bot_name = ref_message.author.display_name.strip()
 
-        chat_memory = load_json_file(chat_memory_file, {})
+        chat_memory = await async_load_json_file(chat_memory_file, {})
         chat_history_list = chat_memory.get(channel_id, [])
 
-        user_profiles_snapshot = load_json_file(user_profiles_file, {})
+        user_profiles_snapshot = await async_load_json_file(user_profiles_file, {})
         speaker_affinity = get_user_affinity_score(
             user_profiles_snapshot,
             message.author.display_name,
@@ -897,7 +961,7 @@ def run_bot(
             if is_author_bot
             else False
         )
-        is_explicit_trigger = client.user.mentioned_in(message) or has_keyword or replied_to_self or addressed_by_fellow_bot
+        is_explicit_trigger = _is_directly_mentioned(message) or has_keyword or replied_to_self or addressed_by_fellow_bot
 
         if is_explicit_trigger and not directed_at_other_bot and not is_author_bot:
             channel_followup_state[channel_id] = {
@@ -981,17 +1045,64 @@ def run_bot(
         has_voice_note_input = (not is_author_bot) and is_audio_voice_attachment(message)
         voice_transcript_text = ""
         if has_voice_note_input and not directed_at_other_bot:
-            audio_raw, audio_fname = await fetch_audio_bytes_from_message(message)
-            if audio_raw:
-                voice_transcript_text = await transcribe_voice_attachment(
-                    audio_raw, filename=audio_fname, api_key=api_key, bot_name=client.user.display_name
-                )
-                if voice_transcript_text:
-                    clean_content = (
-                        f"{clean_content}\n[Spoken Voice Note Transcript: '{voice_transcript_text}']".strip()
-                        if clean_content
-                        else f"[Spoken Voice Note Transcript: '{voice_transcript_text}']"
+            voice_cache_key = f"voice_{message.id}"
+            claimed_voice = False
+            cached_voice_val = None
+
+            def _try_claim_voice_lock(c):
+                nonlocal claimed_voice, cached_voice_val
+                existing = c.get(voice_cache_key)
+                now_v = time.time()
+                if isinstance(existing, str) and existing and not existing.startswith("PROCESSING"):
+                    cached_voice_val = existing
+                    return c
+                if isinstance(existing, str) and existing.startswith("PROCESSING"):
+                    parts = existing.split("|")
+                    lock_t = float(parts[1]) if len(parts) > 1 else now_v
+                    if (now_v - lock_t) < 25.0:
+                        cached_voice_val = existing
+                        return c
+                c[voice_cache_key] = f"PROCESSING|{now_v}|{client.user.id}"
+                claimed_voice = True
+                return c
+
+            await async_update_json_file(shared_image_cache_file, {}, _try_claim_voice_lock)
+
+            if claimed_voice:
+                audio_raw, audio_fname = await fetch_audio_bytes_from_message(message)
+                if audio_raw:
+                    voice_transcript_text = await transcribe_voice_attachment(
+                        audio_raw, filename=audio_fname, api_key=api_key, bot_name=client.user.display_name
                     )
+
+                def _save_voice_transcript(c):
+                    if voice_transcript_text:
+                        c[voice_cache_key] = voice_transcript_text
+                    else:
+                        c.pop(voice_cache_key, None)
+                    voice_keys = [k for k in c.keys() if isinstance(k, str) and k.startswith("voice_")]
+                    if len(voice_keys) > 100:
+                        for old_vk in voice_keys[:-100]:
+                            c.pop(old_vk, None)
+                    return c
+                await async_update_json_file(shared_image_cache_file, {}, _save_voice_transcript)
+            else:
+                if isinstance(cached_voice_val, str) and cached_voice_val.startswith("PROCESSING"):
+                    for _ in range(18):
+                        await asyncio.sleep(0.55)
+                        v_cache = await async_load_json_file(shared_image_cache_file, {})
+                        cached_voice_val = v_cache.get(voice_cache_key)
+                        if not (isinstance(cached_voice_val, str) and cached_voice_val.startswith("PROCESSING")):
+                            break
+                if isinstance(cached_voice_val, str) and cached_voice_val and not cached_voice_val.startswith("PROCESSING"):
+                    voice_transcript_text = cached_voice_val
+
+            if voice_transcript_text:
+                clean_content = (
+                    f"{clean_content}\n[Spoken Voice Note Transcript: '{voice_transcript_text}']".strip()
+                    if clean_content
+                    else f"[Spoken Voice Note Transcript: '{voice_transcript_text}']"
+                )
 
         spontaneous_mult = compute_spontaneous_interest_multiplier(
             clean_content=clean_content,
@@ -1006,7 +1117,7 @@ def run_bot(
 
         will_respond = False
         if is_react_only:
-            if client.user.mentioned_in(message) and not directed_at_other_bot:
+            if _is_directly_mentioned(message) and not directed_at_other_bot:
                 try:
                     await message.channel.send(f"*(🤐 {client.user.display_name} is in react-only mode here.)*")
                 except Exception:
@@ -1297,20 +1408,30 @@ def run_bot(
                 is_queued_waiter = True
 
             # Two-Wave Multi-Bot Coordination & Crowd Cap (3 responders max on 'hey bots', max 1 wait hop <= 2.2s)
-            wave_allowed, wave_slot = await claim_or_coordinate_turn_wave(
-                shared_image_cache_file=shared_image_cache_file,
-                message_id=message.id,
-                my_bot_id=client.user.id,
-                my_display_name=client.user.display_name,
-                clean_content=clean_content,
-            )
-            if not wave_allowed:
-                print(f"[{client.user.display_name}] [CROWD CAP] Skipping collective turn (3-bot responder cap reached).")
-                return
-
-            async with ch_lock:
+            wave_claimed = False
+            lock_acquired = False
+            try:
+                wave_allowed, wave_slot = await claim_or_coordinate_turn_wave(
+                    shared_image_cache_file=shared_image_cache_file,
+                    message_id=message.id,
+                    my_bot_id=client.user.id,
+                    my_display_name=client.user.display_name,
+                    clean_content=clean_content,
+                )
+                if not wave_allowed:
+                    print(f"[{client.user.display_name}] [CROWD CAP] Skipping collective turn (3-bot responder cap reached).")
+                    return
+                wave_claimed = True
+                await ch_lock.acquire()
+                lock_acquired = True
+            finally:
                 if is_queued_waiter:
                     channel_pending_waiters[channel_id] = max(0, channel_pending_waiters.get(channel_id, 1) - 1)
+                    is_queued_waiter = False
+                if wave_claimed and not lock_acquired:
+                    await asyncio.to_thread(mark_turn_wave_complete, shared_image_cache_file, message.id, client.user.id)
+
+            try:
                 channel_in_coalesce_window[channel_id] = True
                 try:
                     # Upgrade #8 — Velocity & Punctuation-Aware Adaptive Coalescing Window (0.12s vs 1.25s)
@@ -1370,6 +1491,7 @@ def run_bot(
                         dynamic_system["content"] += build_media_and_meme_rules(ch_enable_image_gen, ch_enable_gifs)
 
                         coalesced_user_lines = []
+                        coalesced_msg_ids = []
                         for m in reversed(raw_history[-4:]):
                             if m.get("role") == "system":
                                 continue
@@ -1378,6 +1500,8 @@ def run_bot(
                             m_addr = m.get("addressed_bot")
                             if m_addr and m_addr.lower() != client.user.display_name.lower():
                                 break
+                            if isinstance(m.get("message_id"), int):
+                                coalesced_msg_ids.append(int(m["message_id"]))
                             if m.get("role") == "user" and isinstance(m.get("content"), str):
                                 user_typed_lines = []
                                 for raw_ln in m["content"].split("\n"):
@@ -1399,12 +1523,10 @@ def run_bot(
                         combined_recent_prompt = "\n".join(coalesced_user_lines) if coalesced_user_lines else clean_content
 
                         # Load pre-computed semantic_tags from _room_state for Hybrid BM25 + Ebbinghaus RAG (#4)
-                        scache_turn = load_json_file(shared_image_cache_file, {})
-                        room_sem_tags = (
-                            scache_turn.get("_room_state", {}).get(str(channel_id), {}).get("semantic_tags", [])
-                            if isinstance(scache_turn.get("_room_state", {}).get(str(channel_id)), dict)
-                            else []
-                        )
+                        scache_turn = await async_load_json_file(shared_image_cache_file, {})
+                        room_sem_tags = _get_channel_subdict(scache_turn.get("_room_state"), channel_id).get("semantic_tags", [])
+                        if not isinstance(room_sem_tags, list):
+                            room_sem_tags = []
                         active_topic_query = f"{combined_recent_prompt} {reply_context_str}".strip()
                         relevant_ltm = select_relevant_memories(
                             load_json_file(long_term_memory_file, []),
@@ -1655,20 +1777,19 @@ def run_bot(
                         bot_thought_text = None
                         intentional_silence = False
                         if res is not None and res.status_code == 200:
-                            raw_reply = res.json().get("choices", [{}])[0].get("message", {}).get("content", "") or ""
+                            raw_reply = _extract_choice_content(res)
                             if not is_explicit_trigger and INTENTIONAL_NO_RESPONSE_REGEX.search(raw_reply):
                                 intentional_silence = True
                             reply = ERROR_REPLY_STRIP_REGEX.sub('', raw_reply).strip()
 
                         if intentional_silence:
-                            mark_turn_wave_complete(shared_image_cache_file, message.id, client.user.id)
                             print(f"[{client.user.display_name}] [INFO] Model chose intentional silence on non-explicit turn; skipping reply.")
                             return
 
                         should_try_fallback = (
                             not reply
                             and not intentional_silence
-                            and (res is None or res.status_code in (200, 429, 500, 502, 503, 504))
+                            and (res is None or res.status_code == 200 or res.status_code in RETRYABLE_HTTP_STATUSES)
                         )
 
                         if should_try_fallback and image_bytes and ch_enable_vision:
@@ -1697,7 +1818,7 @@ def run_bot(
                                     glitch_tracker=turn_glitch_tracker
                                 )
                                 if fb_v_res is not None and fb_v_res.status_code == 200:
-                                    raw_reply = fb_v_res.json().get("choices", [{}])[0].get("message", {}).get("content", "")
+                                    raw_reply = _extract_choice_content(fb_v_res)
                                     reply = ERROR_REPLY_STRIP_REGEX.sub('', raw_reply or "").strip()
                                     if reply:
                                         res = fb_v_res
@@ -1730,7 +1851,7 @@ def run_bot(
                                     glitch_tracker=turn_glitch_tracker
                                 )
                                 if fb_res is not None and fb_res.status_code == 200:
-                                    raw_reply = fb_res.json().get("choices", [{}])[0].get("message", {}).get("content", "")
+                                    raw_reply = _extract_choice_content(fb_res)
                                     reply = ERROR_REPLY_STRIP_REGEX.sub('', raw_reply or "").strip()
                                     if reply:
                                         res = fb_res
@@ -1739,7 +1860,6 @@ def run_bot(
                         if not reply:
                             is_error_reply = True
                             if is_author_bot or not is_explicit_trigger or just_spoke_seconds_ago:
-                                mark_turn_wave_complete(shared_image_cache_file, message.id, client.user.id)
                                 print(f"[{client.user.display_name}] [INFO] Suppressing public error notice on non-explicit/follow-up turn after retry drop.")
                                 return
                             if res is not None and res.status_code != 200:
@@ -1988,7 +2108,6 @@ def run_bot(
                             if not reply and reply_before_echo:
                                 print(f"[{client.user.display_name}] [ANTI-ECHO GUARD] Blocked verbatim echo of user message: '{reply_before_echo[:80]}'")
                                 if not final_gif and not img_prompt and not raw_voice_content:
-                                    mark_turn_wave_complete(shared_image_cache_file, message.id, client.user.id)
                                     return
 
                             if not reply and raw_voice_content:
@@ -2102,7 +2221,6 @@ def run_bot(
                         files_to_send.append(discord.File(fp=voice_file, filename="voice_message.mp3"))
 
                     sent_msg = None
-                    send_kwargs = {" view": media_view} if media_view is not None else {}
                     try:
                         if final_gif:
                             if media_view is not None:
@@ -2136,18 +2254,17 @@ def run_bot(
                         print(f"[{client.user.display_name}] [ERROR] Discord upload failed: {e}")
                         image_file = None
                         voice_file = None
-                        sent_msg = await message.channel.send(
-                            f"{final_reply}\n*(System: Failed to upload media file. It may be corrupted or too large.)*"
-                        )
+                        fallback_notice = f"{(final_reply or '')[:1850]}\n*(System: Failed to upload media file. It may be corrupted or too large.)*".strip()
+                        try:
+                            sent_msg = await message.channel.send(fallback_notice)
+                        except Exception as fb_send_err:
+                            print(f"[{client.user.display_name}] [ERROR] Fallback Discord send also failed: {fb_send_err}")
 
-                    max_hist_msg_id = max(
-                        (int(m["message_id"]) for m in raw_history if isinstance(m.get("message_id"), int)),
-                        default=message.id
-                    )
+                    max_coalesced_msg_id = max(coalesced_msg_ids, default=message.id)
                     channel_last_replied_msg_id[channel_id] = max(
                         channel_last_replied_msg_id.get(channel_id, 0),
                         message.id,
-                        max_hist_msg_id
+                        max_coalesced_msg_id
                     )
 
                     if sent_msg and img_prompt and image_file:
@@ -2267,8 +2384,8 @@ def run_bot(
                             max_history_length
                         )
 
-                    # Signal Wave 1 completion so any Wave 2 Co-Star bots wake up immediately!
-                    mark_turn_wave_complete(shared_image_cache_file, message.id, client.user.id)
+                    # Signal Wave 1 completion so any Wave 2 Co-Star bots wake up immediately (also guaranteed in finally)!
+                    await asyncio.to_thread(mark_turn_wave_complete, shared_image_cache_file, message.id, client.user.id)
 
                     # Phase 1B — Non-Blocking Unified Subconscious Cognitive Engine (0ms typing latency impact!)
                     if not is_error_reply and clean_mem_reply:
@@ -2293,7 +2410,7 @@ def run_bot(
                                     api_key=api_key,
                                     api_url=api_url,
                                 )
-                                record_ipc_heartbeat()
+                                await asyncio.to_thread(record_ipc_heartbeat)
                                 await sync_bot_custom_status(channel_id)
                             except Exception as sub_e:
                                 print(f"[{client.user.display_name}] [SUBCONSCIOUS WARN] {sub_e}")
@@ -2307,7 +2424,8 @@ def run_bot(
                             pass
 
                     if reacted_emoji:
-                        update_message_reaction_ledger(
+                        await asyncio.to_thread(
+                            update_message_reaction_ledger,
                             chat_memory_file=chat_memory_file,
                             user_profiles_file=user_profiles_file,
                             channel_id=channel_id,
@@ -2318,12 +2436,16 @@ def run_bot(
                             reactor_is_bot=True,
                             my_bot_name=client.user.display_name,
                         )
+            finally:
+                ch_lock.release()
+                await asyncio.to_thread(mark_turn_wave_complete, shared_image_cache_file, message.id, client.user.id)
         elif react_task:
             # Even when the bot did not send a text reply, record its silent emoji reaction in the In-Place Reaction Ledger!
             try:
                 reacted_emoji = await react_task
                 if reacted_emoji:
-                    update_message_reaction_ledger(
+                    await asyncio.to_thread(
+                        update_message_reaction_ledger,
                         chat_memory_file=chat_memory_file,
                         user_profiles_file=user_profiles_file,
                         channel_id=channel_id,
@@ -2346,7 +2468,8 @@ def run_bot(
         if not member:
             return
         emoji_str = str(payload.emoji)
-        update_message_reaction_ledger(
+        await asyncio.to_thread(
+            update_message_reaction_ledger,
             chat_memory_file=chat_memory_file,
             user_profiles_file=user_profiles_file,
             channel_id=payload.channel_id,
@@ -2367,7 +2490,8 @@ def run_bot(
         if not member:
             return
         emoji_str = str(payload.emoji)
-        update_message_reaction_ledger(
+        await asyncio.to_thread(
+            update_message_reaction_ledger,
             chat_memory_file=chat_memory_file,
             user_profiles_file=user_profiles_file,
             channel_id=payload.channel_id,
@@ -2383,7 +2507,7 @@ def run_bot(
     async def on_member_join(member: discord.Member):
         if getattr(member, "bot", False) or not getattr(member, "guild", None):
             return
-        conf_all = load_json_file(channel_config_file, {})
+        conf_all = await async_load_json_file(channel_config_file, {})
         g_key = f"guild_welcome_{member.guild.id}"
         g_conf = conf_all.get(g_key, {})
         if not isinstance(g_conf, dict) or not g_conf.get("enabled", False):

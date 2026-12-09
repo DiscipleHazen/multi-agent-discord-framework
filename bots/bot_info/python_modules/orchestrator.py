@@ -4,7 +4,6 @@ import ast
 import sys
 import json
 import time
-import math
 import glob
 import socket
 import shutil
@@ -17,20 +16,18 @@ import ctypes
 import asyncio
 import argparse
 import py_compile
-from datetime import datetime, timezone
+from datetime import datetime
 from urllib.parse import urlparse, parse_qs
 
 from core_system import (
     load_json_file,
     update_json_file,
     _is_pid_alive,
-    get_all_model_telemetry,
 )
 from subconscious_engine import (
     sanitize_or_reject_sensitive_pii,
     pack_salience_fact,
     unpack_salience_fact,
-    format_fact_for_display,
     compute_ebbinghaus_retention,
 )
 from memory_and_context import (
@@ -426,29 +423,58 @@ def ensure_webui_admin_token(env_path: str) -> str:
     return new_tok
 
 
+def _has_proxy_or_remote_headers(headers: dict[str, str]) -> bool:
+    """Returns True if the HTTP request carries reverse-proxy/tunnel headers or a non-loopback Host."""
+    for h_key in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip", "x-forwarded-host", "forwarded", "via"):
+        if headers.get(h_key, "").strip():
+            return True
+    host_hdr = headers.get("host", "").strip().lower()
+    if host_hdr:
+        # Strip port if present (handling IPv6 [::1]:8765)
+        if host_hdr.startswith("["):
+            host_only = host_hdr.split("]", 1)[0].lstrip("[")
+        else:
+            host_only = host_hdr.split(":", 1)[0]
+        if host_only not in ("127.0.0.1", "localhost", "::1"):
+            return True
+    return False
+
+
 def is_webui_request_authorized(
     peer_ip: str,
     headers: dict[str, str],
     query_params: dict[str, list[str]],
     admin_token: str,
+    tunnel_active: bool = False,
+    method: str = "GET",
 ) -> bool:
     """
     Verifies whether an HTTP/SSE request to `/api/*` is authorized:
-    1. If the caller provides a valid `X-Admin-Token` header or `?token=...` query parameter
-       matching `admin_token` (constant-time `secrets.compare_digest`), returns True.
-    2. If the request originates from `127.0.0.1` / `::1` and `WEBUI_STRICT_LOCAL_AUTH`
-       is not enabled, allows local machine access automatically.
+    1. Rejects cross-site browser requests (`Sec-Fetch-Site: cross-site`).
+    2. If the caller provides a valid `X-Admin-Token` header or `?token=...` query parameter
+       matching the active `WEBUI_ADMIN_TOKEN` (constant-time `secrets.compare_digest`), returns True.
+    3. Never grants automatic loopback bypass if a public tunnel is active, if proxy/tunnel
+       headers are present, or on state-mutating `POST` requests when `WEBUI_STRICT_LOCAL_AUTH` is set.
     """
-    if not admin_token:
+    sec_fetch_site = headers.get("sec-fetch-site", "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        return False
+
+    effective_token = (os.getenv("WEBUI_ADMIN_TOKEN", "") or admin_token or "").strip()
+    if not effective_token:
         return True
     provided = (
         headers.get("x-admin-token", "").strip()
         or (query_params.get("token", [""])[0] or "").strip()
     )
-    if provided and secrets.compare_digest(provided, admin_token):
+    if provided and secrets.compare_digest(provided, effective_token):
         return True
+
+    if tunnel_active or _has_proxy_or_remote_headers(headers):
+        return False
+
     strict_local = os.getenv("WEBUI_STRICT_LOCAL_AUTH", "0").strip() in ("1", "true", "yes")
-    if not strict_local and peer_ip in ("127.0.0.1", "::1", "localhost"):
+    if not strict_local and method.upper() == "GET" and peer_ip in ("127.0.0.1", "::1", "localhost"):
         return True
     return False
 
@@ -508,8 +534,17 @@ def upsert_env_variable(env_path: str, key: str, value: str) -> bool:
     if not found:
         new_lines.append(f"{clean_k}={clean_v}")
 
-    with open(env_path, "w", encoding="utf-8", newline="\n") as f:
+    tmp_path = f"{env_path}.{os.getpid()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(new_lines) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    if os.name != "nt":
+        try:
+            os.chmod(tmp_path, 0o600)
+        except Exception:
+            pass
+    os.replace(tmp_path, env_path)
     return True
 
 
@@ -613,7 +648,6 @@ def generate_new_bot_script(
         kw_list = [safe_name]
 
     clean_identity = (system_prompt_identity or f"You are {bot_name}, a witty Discord personality.").strip()
-    clean_identity_escaped = clean_identity.replace('"""', '\\"\\"\\"')
 
     script_content = f'''import sys, os
 from dotenv import load_dotenv
@@ -623,26 +657,28 @@ from main_bot import run_bot
 from bot_discovery import build_universal_media_instructions
 load_dotenv(os.path.join(current_dir, 'bot_info', '.env'))
 
+BASE_IDENTITY = {repr(clean_identity)}
+
 def get_system_prompt(enable_image_gen: bool, enable_voice: bool, enable_gifs: bool = True) -> dict:
     media_section = build_universal_media_instructions(
         enable_image_gen=enable_image_gen,
         enable_voice=enable_voice,
         enable_gifs=enable_gifs
     )
+    prompt_body = (
+        BASE_IDENTITY
+        + "\\n\\n### Strict Formatting & Spacing Rules\\n"
+        + "- Write your response as a single compact line or tight paragraph with NO blank lines between sentences.\\n"
+        + "- Wrap physical actions/emotes in single asterisks like *sighs* or *grins*, never square brackets.\\n\\n"
+        + "### Memory & Smart Learning (3-Tier Protocol)\\n"
+        + "- User Personal Facts (self-stated only): [LEARN_USER: username | concise objective fact]\\n"
+        + "- Shared General Knowledge (universal trivia/science): [LEARN_GENERAL: concise objective fact]\\n"
+        + "- Server-Specific Lore (Discord server events/jokes only): [LEARN: concise objective fact]\\n\\n"
+        + media_section
+    )
     return {{
         'role': 'system',
-        'content': f"""{clean_identity_escaped}
-
-### Strict Formatting & Spacing Rules
-- Write your response as a single compact line or tight paragraph with NO blank lines between sentences.
-- Wrap physical actions/emotes in single asterisks like *sighs* or *grins*, never square brackets.
-
-### Memory & Smart Learning (3-Tier Protocol)
-- User Personal Facts (self-stated only): [LEARN_USER: username | concise objective fact]
-- Shared General Knowledge (universal trivia/science): [LEARN_GENERAL: concise objective fact]
-- Server-Specific Lore (Discord server events/jokes only): [LEARN: concise objective fact]
-
-{{media_section}}"""
+        'content': prompt_body
     }}
 
 # --- BOT CONFIGURATION CONSTANTS ---
@@ -750,7 +786,7 @@ def update_bot_script_constants(script_path: str, updates: dict) -> tuple[bool, 
                 rep_val = repr(val)
                 src = re.sub(
                     rf"(?m)^{const_name}\s*=\s*.*$",
-                    f"{const_name} = {rep_val}",
+                    lambda _m, c=const_name, r=rep_val: f"{c} = {r}",
                     src,
                 )
             except Exception:
@@ -758,11 +794,36 @@ def update_bot_script_constants(script_path: str, updates: dict) -> tuple[bool, 
 
     if "keywords" in updates and isinstance(updates["keywords"], list):
         kw_clean = [str(x).strip() for x in updates["keywords"] if str(x).strip()]
-        src = re.sub(
-            r"(?m)^TRIGGER_KEYWORDS\s*=\s*.*$",
-            f"TRIGGER_KEYWORDS = {repr(kw_clean)}",
-            src,
-        )
+        replaced_kw = False
+        try:
+            kw_tree = ast.parse(src, filename=script_path)
+            for node in kw_tree.body:
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == "TRIGGER_KEYWORDS"
+                    and getattr(node, "end_lineno", None) is not None
+                ):
+                    src_lines = src.splitlines(keepends=True)
+                    line_ending = "\n"
+                    if src_lines and src_lines[node.lineno - 1].endswith("\r\n"):
+                        line_ending = "\r\n"
+                    src = (
+                        "".join(src_lines[: node.lineno - 1])
+                        + f"TRIGGER_KEYWORDS = {repr(kw_clean)}{line_ending}"
+                        + "".join(src_lines[node.end_lineno :])
+                    )
+                    replaced_kw = True
+                    break
+        except Exception:
+            pass
+        if not replaced_kw:
+            src = re.sub(
+                r"(?m)^TRIGGER_KEYWORDS\s*=\s*.*$",
+                lambda _m, r=repr(kw_clean): f"TRIGGER_KEYWORDS = {r}",
+                src,
+            )
 
     try:
         ast.parse(src, filename=script_path)
@@ -856,7 +917,7 @@ def kill_orphaned_bot_processes(script_names: list[str], exclude_pids: set[int] 
             ps_cmd = (
                 f"$excl = @({excl_str}); "
                 "$procs = Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" -ErrorAction SilentlyContinue | "
-                f"Where-Object {{ $_.CommandLine -match '({names_regex})' -and ($excl -notcontains $_.ProcessId) }}; "
+                f"Where-Object {{ $_.CommandLine -match '(^|[\\s\"\\\\])({names_regex})($|[\\s\"])' -and ($excl -notcontains $_.ProcessId) }}; "
                 "foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; Write-Output $p.ProcessId }"
             )
             res = subprocess.run(
@@ -872,7 +933,8 @@ def kill_orphaned_bot_processes(script_names: list[str], exclude_pids: set[int] 
         except Exception:
             pass
     else:
-        # Pure-Python /proc/<pid>/cmdline scanner for Linux/POSIX
+        # Pure-Python /proc/<pid>/cmdline scanner for Linux/POSIX (exact argv token matching)
+        target_set = set(target_basenames)
         try:
             for entry in os.listdir("/proc"):
                 if not entry.isdigit():
@@ -883,10 +945,20 @@ def kill_orphaned_bot_processes(script_names: list[str], exclude_pids: set[int] 
                 cmdline_path = f"/proc/{pid}/cmdline"
                 try:
                     with open(cmdline_path, "rb") as cf:
-                        raw_cmd = cf.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
+                        raw_bytes = cf.read()
+                    argv = [
+                        part.decode("utf-8", errors="ignore")
+                        for part in raw_bytes.split(b"\x00")
+                        if part
+                    ]
                 except Exception:
                     continue
-                if "python" in raw_cmd and any(b in raw_cmd for b in target_basenames):
+                if not argv:
+                    continue
+                exe_name = os.path.basename(argv[0]).lower()
+                if "python" not in exe_name:
+                    continue
+                if any(os.path.basename(arg).lower() in target_set for arg in argv[1:]):
                     try:
                         os.kill(pid, signal.SIGTERM)
                         killed_pids.append(pid)
@@ -920,10 +992,6 @@ def reap_orphaned_locks_and_temps(search_dirs: list[str], active_child_pids: set
                         reaped += 1
                         continue
                     if fpath.endswith(".lock"):
-                        if age > 10.0:
-                            os.remove(fpath)
-                            reaped += 1
-                            continue
                         with open(fpath, "r", encoding="utf-8", errors="ignore") as lf:
                             raw = lf.read(64).strip()
                         if "|" in raw:
@@ -933,6 +1001,10 @@ def reap_orphaned_locks_and_temps(search_dirs: list[str], active_child_pids: set
                                 if lock_pid not in active_pids and not _is_pid_alive(lock_pid):
                                     os.remove(fpath)
                                     reaped += 1
+                                continue
+                        if age > 10.0:
+                            os.remove(fpath)
+                            reaped += 1
                 except Exception:
                     continue
     return reaped
@@ -1175,6 +1247,13 @@ def build_control_plane_state_snapshot(
     # Track per-bot user profiles & persona prompts so the Social Graph builds directed edges for EVERY bot!
     per_bot_uprof: dict[str, dict] = {}
     per_bot_prompts: dict[str, str] = {}
+    uprof_sources: list[tuple[str, dict]] = []
+    ltm_sources: list[tuple[str, list]] = []
+    if user_profiles_file and os.path.exists(user_profiles_file):
+        uprof_sources.append((os.path.basename(user_profiles_file), dict(uprof)))
+    if long_term_memory_file and os.path.exists(long_term_memory_file):
+        ltm_sources.append((os.path.basename(long_term_memory_file), list(ltm)))
+
     for b_key_name, mb_obj in supervisor.bots.items():
         try:
             if os.path.exists(mb_obj.script_path):
@@ -1191,12 +1270,14 @@ def build_control_plane_state_snapshot(
             sub_u = load_json_file(up_path, {})
             if isinstance(sub_u, dict):
                 per_bot_uprof[b_prefix] = sub_u
+                uprof_sources.append((os.path.basename(up_path), sub_u))
                 for uk, uv in sub_u.items():
                     if isinstance(uv, list):
                         uprof.setdefault(uk, []).extend(x for x in uv if x not in uprof.get(uk, []))
         for lt_path in sorted(glob.glob(os.path.join(ltm_dir, "*_long_term_memory.json"))):
             sub_l = load_json_file(lt_path, [])
             if isinstance(sub_l, list):
+                ltm_sources.append((os.path.basename(lt_path), sub_l))
                 for item in sub_l:
                     if item not in ltm:
                         ltm.append(item)
@@ -1244,16 +1325,29 @@ def build_control_plane_state_snapshot(
         norm_b = re.sub(r"[^a-z0-9]", "", b_key.lower())
         best_prof = {}
         best_prompt = ""
+        # Exact normalized match first
         for p_k, p_dict in per_bot_uprof.items():
             norm_pk = re.sub(r"[^a-z0-9]", "", p_k.lower())
-            if norm_pk and (norm_pk in norm_b or norm_b in norm_pk or ("cat" in norm_pk and "cat" in norm_b)):
+            if norm_pk and norm_pk == norm_b:
                 best_prof = p_dict
                 break
+        if not best_prof:
+            for p_k, p_dict in per_bot_uprof.items():
+                norm_pk = re.sub(r"[^a-z0-9]", "", p_k.lower())
+                if norm_pk and (norm_pk in norm_b or norm_b in norm_pk):
+                    best_prof = p_dict
+                    break
         for pr_k, pr_txt in per_bot_prompts.items():
             norm_prk = re.sub(r"[^a-z0-9]", "", pr_k.lower())
-            if norm_prk and (norm_prk in norm_b or norm_b in norm_prk or ("cat" in norm_prk and "cat" in norm_b)):
+            if norm_prk and norm_prk == norm_b:
                 best_prompt = pr_txt
                 break
+        if not best_prompt:
+            for pr_k, pr_txt in per_bot_prompts.items():
+                norm_prk = re.sub(r"[^a-z0-9]", "", pr_k.lower())
+                if norm_prk and (norm_prk in norm_b or norm_b in norm_prk):
+                    best_prompt = pr_txt
+                    break
         return best_prof, best_prompt
 
     edges = []
@@ -1326,18 +1420,41 @@ def build_control_plane_state_snapshot(
     # 2. Memory Salience & Ebbinghaus Decay CRUD Table (#11)
     now_ts = time.time()
     memory_rows = []
-    for uname, flist in (uprof or {}).items():
-        if not isinstance(uname, str) or uname.startswith("_") or not isinstance(flist, list):
-            continue
-        for idx, raw_f in enumerate(flist):
+    for src_fname, src_uprof in uprof_sources:
+        for uname, flist in (src_uprof or {}).items():
+            if not isinstance(uname, str) or uname.startswith("_") or not isinstance(flist, list):
+                continue
+            for idx, raw_f in enumerate(flist):
+                s_clean = str(raw_f).strip()
+                if not s_clean or RAPPORT_ENTRY_REGEX.match(s_clean):
+                    continue
+                info = unpack_salience_fact(s_clean)
+                ret = compute_ebbinghaus_retention(s_clean, now_ts=now_ts)
+                memory_rows.append({
+                    "store": "user_profiles",
+                    "source_file": src_fname,
+                    "owner": uname,
+                    "index": idx,
+                    "text": info["text"],
+                    "salience": info["salience"],
+                    "category": info["category"],
+                    "date": info["date"],
+                    "recalls": info["recalls"],
+                    "retention_pct": round(min(100.0, ret), 1),
+                    "raw": s_clean,
+                })
+
+    for src_fname, src_ltm in ltm_sources:
+        for idx, raw_f in enumerate(src_ltm if isinstance(src_ltm, list) else []):
             s_clean = str(raw_f).strip()
-            if not s_clean or RAPPORT_ENTRY_REGEX.match(s_clean):
+            if not s_clean:
                 continue
             info = unpack_salience_fact(s_clean)
             ret = compute_ebbinghaus_retention(s_clean, now_ts=now_ts)
             memory_rows.append({
-                "store": "user_profiles",
-                "owner": uname,
+                "store": "long_term_memory",
+                "source_file": src_fname,
+                "owner": "Server Lore",
                 "index": idx,
                 "text": info["text"],
                 "salience": info["salience"],
@@ -1348,25 +1465,7 @@ def build_control_plane_state_snapshot(
                 "raw": s_clean,
             })
 
-    for idx, raw_f in enumerate(ltm if isinstance(ltm, list) else []):
-        s_clean = str(raw_f).strip()
-        if not s_clean:
-            continue
-        info = unpack_salience_fact(s_clean)
-        ret = compute_ebbinghaus_retention(s_clean, now_ts=now_ts)
-        memory_rows.append({
-            "store": "long_term_memory",
-            "owner": "Server Lore",
-            "index": idx,
-            "text": info["text"],
-            "salience": info["salience"],
-            "category": info["category"],
-            "date": info["date"],
-            "recalls": info["recalls"],
-            "retention_pct": round(min(100.0, ret), 1),
-            "raw": s_clean,
-        })
-
+    gkm_fname = os.path.basename(general_memory_file) if general_memory_file else "general_knowledge.json"
     for idx, raw_f in enumerate(gkm if isinstance(gkm, list) else []):
         s_clean = str(raw_f).strip()
         if not s_clean:
@@ -1375,6 +1474,7 @@ def build_control_plane_state_snapshot(
         ret = compute_ebbinghaus_retention(s_clean, now_ts=now_ts)
         memory_rows.append({
             "store": "general_knowledge",
+            "source_file": gkm_fname,
             "owner": "General Knowledge",
             "index": idx,
             "text": info["text"],
@@ -1497,7 +1597,8 @@ class BuiltInPublicTunnelManager:
         try:
             self.supervisor.append_log("Tunnel", f"Auto-downloading standalone cloudflared binary ({bin_name})...", "INFO")
             tmp_bin = local_bin + ".tmp"
-            urllib.request.urlretrieve(dl_url, tmp_bin)
+            with urllib.request.urlopen(dl_url, timeout=30) as resp, open(tmp_bin, "wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
             if os.path.exists(tmp_bin) and os.path.getsize(tmp_bin) > 5_000_000:
                 if os.name != "nt":
                     os.chmod(tmp_bin, 0o755)
@@ -1622,6 +1723,7 @@ class ManagedBotProcess:
         self.cpu_percent: float = 0.0
         self.last_stdout_ts: float = 0.0
         self.manual_stop: bool = False
+        self._lifecycle_lock: asyncio.Lock = asyncio.Lock()
 
 
 class MultiBotSupervisor:
@@ -1737,12 +1839,16 @@ class MultiBotSupervisor:
 
     def append_log(self, bot_name: str, line: str, level: str = "INFO"):
         now_dt = datetime.now()
+        clean_msg = line.strip()
+        tok = os.getenv("WEBUI_ADMIN_TOKEN", "").strip()
+        if tok and tok in clean_msg:
+            clean_msg = clean_msg.replace(tok, "[REDACTED_TOKEN]")
         entry = {
             "ts": time.time(),
             "time_str": now_dt.strftime("%H:%M:%S"),
             "bot": bot_name,
             "level": level,
-            "msg": line.strip()[:350],
+            "msg": clean_msg[:350],
         }
         self.log_ring_buffer.append(entry)
         if len(self.log_ring_buffer) > 250:
@@ -1752,7 +1858,7 @@ class MultiBotSupervisor:
                 safe_b = re.sub(r"[^a-zA-Z0-9_\-]", "_", bot_name or "orchestrator")
                 log_f = os.path.join(self.logs_dir, f"{safe_b}.log")
                 with open(log_f, "a", encoding="utf-8") as lf:
-                    lf.write(f"[{now_dt.strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {line.strip()}\n")
+                    lf.write(f"[{now_dt.strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {clean_msg}\n")
             except Exception:
                 pass
         self.broadcast_sse_event("log", entry)
@@ -1794,7 +1900,7 @@ class MultiBotSupervisor:
             })
         return out
 
-    async def start_bot(self, bot_name: str):
+    async def _start_bot_unlocked(self, bot_name: str):
         mb = self.bots.get(bot_name)
         if not mb or mb.status == "RUNNING":
             return
@@ -1847,6 +1953,13 @@ class MultiBotSupervisor:
             mb.status = "STOPPED"
             self.append_log(bot_name, f"Failed to spawn process: {e}", "ERROR")
 
+    async def start_bot(self, bot_name: str):
+        mb = self.bots.get(bot_name)
+        if not mb:
+            return
+        async with mb._lifecycle_lock:
+            await self._start_bot_unlocked(bot_name)
+
     async def _stream_bot_stdout(self, mb: ManagedBotProcess, proc: asyncio.subprocess.Process):
         if not proc.stdout:
             return
@@ -1867,6 +1980,8 @@ class MultiBotSupervisor:
         rc = await proc.wait()
         if mb.process is not proc:
             return
+        if mb.pid:
+            _CPU_TIME_SNAPSHOTS.pop(mb.pid, None)
         mb.pid = None
         mb.ram_mb = 0.0
         mb.cpu_percent = 0.0
@@ -1896,13 +2011,15 @@ class MultiBotSupervisor:
         if not mb.manual_stop and self.running and not mb.limiter.quarantined:
             await self.start_bot(mb.name)
 
-    async def stop_bot(self, bot_name: str, manual: bool = True):
+    async def _stop_bot_unlocked(self, bot_name: str, manual: bool = True):
         mb = self.bots.get(bot_name)
         if not mb:
             return
         mb.manual_stop = manual
         proc = mb.process
         mb.process = None
+        if mb.pid:
+            _CPU_TIME_SNAPSHOTS.pop(mb.pid, None)
         if proc and proc.returncode is None:
             try:
                 proc.terminate()
@@ -1910,6 +2027,7 @@ class MultiBotSupervisor:
             except Exception:
                 try:
                     proc.kill()
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except Exception:
                     pass
         # Also sweep OS process table for any detached ghost process running this script
@@ -1929,15 +2047,23 @@ class MultiBotSupervisor:
         else:
             self.append_log(bot_name, "Stopped bot process.", "INFO")
 
+    async def stop_bot(self, bot_name: str, manual: bool = True):
+        mb = self.bots.get(bot_name)
+        if not mb:
+            return
+        async with mb._lifecycle_lock:
+            await self._stop_bot_unlocked(bot_name, manual=manual)
+
     async def restart_bot(self, bot_name: str, unquarantine: bool = False):
         mb = self.bots.get(bot_name)
         if not mb:
             return
-        if unquarantine:
-            mb.limiter.reset_quarantine()
-        await self.stop_bot(bot_name, manual=True)
-        await asyncio.sleep(0.35)
-        await self.start_bot(bot_name)
+        async with mb._lifecycle_lock:
+            if unquarantine:
+                mb.limiter.reset_quarantine()
+            await self._stop_bot_unlocked(bot_name, manual=True)
+            await asyncio.sleep(0.35)
+            await self._start_bot_unlocked(bot_name)
 
     async def rolling_hot_reload_all(self, changed_file: str):
         """
@@ -2027,7 +2153,15 @@ class MultiBotSupervisor:
                 # 3. Periodic Orphaned Lock & Temp Reaper (every 60s)
                 if (time.time() - last_reap_ts) >= 60.0:
                     last_reap_ts = time.time()
-                    reaped_cnt = reap_orphaned_locks_and_temps([self.data_dir], active_pids)
+                    reap_dirs = list(dict.fromkeys([
+                        self.data_dir,
+                        self.layout["bot_info_dir"],
+                        self.layout["bots_dir"],
+                        os.path.dirname(self.layout["shared_cache_file"]),
+                        os.path.dirname(self.layout["user_profiles_file"]),
+                        os.path.dirname(self.layout["channel_config_file"]),
+                    ]))
+                    reaped_cnt = reap_orphaned_locks_and_temps(reap_dirs, active_pids)
                     if reaped_cnt > 0:
                         self.append_log("Reaper", f"Evicted {reaped_cnt} orphaned .lock/.tmp file(s).", "INFO")
             except Exception as e:
@@ -2049,16 +2183,58 @@ async def start_webui_http_server(
     admin_token: str = "",
 ):
     dashboard_html_path = os.path.join(supervisor.data_dir, "web_dashboard.html")
+    _snap_cache_lock = asyncio.Lock()
+    _snap_cache_ts: float = 0.0
+    _snap_cache_val: dict | None = None
+
+    async def _get_cached_snapshot(force: bool = False) -> dict:
+        nonlocal _snap_cache_ts, _snap_cache_val
+        now_m = time.monotonic()
+        if not force and _snap_cache_val is not None and (now_m - _snap_cache_ts) < 1.5:
+            return _snap_cache_val
+        async with _snap_cache_lock:
+            now_m = time.monotonic()
+            if not force and _snap_cache_val is not None and (now_m - _snap_cache_ts) < 1.5:
+                return _snap_cache_val
+            snap = await asyncio.to_thread(
+                build_control_plane_state_snapshot,
+                supervisor,
+                shared_cache_file,
+                user_profiles_file,
+                long_term_memory_file,
+                general_memory_file,
+                channel_config_file,
+            )
+            _snap_cache_val = snap
+            _snap_cache_ts = time.monotonic()
+            return snap
 
     async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        def _send_json(status_code: int, payload_obj: dict):
+            status_map = {
+                200: "OK",
+                400: "Bad Request",
+                401: "Unauthorized",
+                404: "Not Found",
+                413: "Payload Too Large",
+            }
+            status_text = status_map.get(status_code, "Error")
+            raw_b = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+            hdr = (
+                f"HTTP/1.1 {status_code} {status_text}\r\n"
+                "Content-Type: application/json; charset=utf-8\r\n"
+                f"Content-Length: {len(raw_b)}\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("utf-8")
+            writer.write(hdr + raw_b)
+
         try:
             req_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             if not req_line:
-                writer.close()
                 return
             parts = req_line.decode("utf-8", errors="ignore").strip().split(" ")
             if len(parts) < 2:
-                writer.close()
                 return
             method, raw_path = parts[0].upper(), parts[1]
             parsed_url = urlparse(raw_path)
@@ -2074,34 +2250,41 @@ async def start_webui_http_server(
                     k, v = h_str.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
 
-            content_len = int(headers.get("content-length", "0") or 0)
-            body_bytes = b""
-            if content_len > 0 and content_len <= 1024 * 512:
-                body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=5.0)
+            try:
+                content_len = int(headers.get("content-length", "0") or 0)
+            except ValueError:
+                _send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
+                await writer.drain()
+                return
+            if content_len < 0:
+                _send_json(400, {"ok": False, "error": "Negative Content-Length header"})
+                await writer.drain()
+                return
+            if content_len > 1024 * 512:
+                _send_json(413, {"ok": False, "error": "Payload Too Large (max 512 KiB)"})
+                await writer.drain()
+                return
 
-            def _send_json(status_code: int, payload_obj: dict):
-                status_text = "Unauthorized" if status_code == 401 else ("Bad Request" if status_code == 400 else "OK")
-                raw_b = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
-                hdr = (
-                    f"HTTP/1.1 {status_code} {status_text}\r\n"
-                    "Content-Type: application/json; charset=utf-8\r\n"
-                    f"Content-Length: {len(raw_b)}\r\n"
-                    "Cache-Control: no-cache\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
-                    "Connection: close\r\n\r\n"
-                ).encode("utf-8")
-                writer.write(hdr + raw_b)
+            body_bytes = b""
+            if content_len > 0:
+                body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=5.0)
 
             peer_info = writer.get_extra_info("peername")
             peer_ip = str(peer_info[0]) if isinstance(peer_info, (tuple, list)) and peer_info else "127.0.0.1"
             query_params = parse_qs(parsed_url.query)
 
-            # Enforce Admin Token Authentication on all /api/* routes for remote/LAN clients
+            # Enforce Admin Token Authentication on all /api/* routes
+            tunnel_active = bool(
+                supervisor.tunnel_manager
+                and supervisor.tunnel_manager.status in ("ONLINE", "STARTING")
+            )
             if path.startswith("/api/"):
-                if not is_webui_request_authorized(peer_ip, headers, query_params, admin_token):
+                if not is_webui_request_authorized(
+                    peer_ip, headers, query_params, admin_token,
+                    tunnel_active=tunnel_active, method=method,
+                ):
                     _send_json(401, {"ok": False, "error": "Unauthorized: Valid WEBUI_ADMIN_TOKEN required."})
                     await writer.drain()
-                    writer.close()
                     return
 
             # 1. Serve `web_dashboard.html` at GET /
@@ -2120,22 +2303,13 @@ async def start_webui_http_server(
                 ).encode("utf-8")
                 writer.write(hdr + html_bytes)
                 await writer.drain()
-                writer.close()
                 return
 
             # 2. Live State Snapshot at GET /api/state
             if method == "GET" and path == "/api/state":
-                snap = build_control_plane_state_snapshot(
-                    supervisor,
-                    shared_cache_file,
-                    user_profiles_file,
-                    long_term_memory_file,
-                    general_memory_file,
-                    channel_config_file,
-                )
+                snap = await _get_cached_snapshot(force=True)
                 _send_json(200, snap)
                 await writer.drain()
-                writer.close()
                 return
 
             # 3. Server-Sent Events (SSE) Live Telemetry Stream at GET /api/stream
@@ -2144,8 +2318,7 @@ async def start_webui_http_server(
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream; charset=utf-8\r\n"
                     "Cache-Control: no-cache\r\n"
-                    "Connection: keep-alive\r\n"
-                    "Access-Control-Allow-Origin: *\r\n\r\n"
+                    "Connection: keep-alive\r\n\r\n"
                 ).encode("utf-8")
                 writer.write(sse_hdr)
                 await writer.drain()
@@ -2159,14 +2332,7 @@ async def start_webui_http_server(
                             writer.write(ev_str.encode("utf-8"))
                             await writer.drain()
                         except asyncio.TimeoutError:
-                            snap = build_control_plane_state_snapshot(
-                                supervisor,
-                                shared_cache_file,
-                                user_profiles_file,
-                                long_term_memory_file,
-                                general_memory_file,
-                                channel_config_file,
-                            )
+                            snap = await _get_cached_snapshot(force=False)
                             ping_frame = f"event: state\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
                             writer.write(ping_frame.encode("utf-8"))
                             await writer.drain()
@@ -2174,12 +2340,25 @@ async def start_webui_http_server(
                     pass
                 finally:
                     supervisor.sse_queues.discard(q)
-                    writer.close()
                 return
 
             # 4. POST Endpoints for Bot Control, Memory CRUD, Channel Sliders & Director Mode
             if method == "POST":
-                req_json = json.loads(body_bytes.decode("utf-8", errors="ignore") or "{}")
+                ctype = headers.get("content-type", "").lower()
+                if ctype and not ctype.startswith("application/json"):
+                    _send_json(400, {"ok": False, "error": "Content-Type must be application/json"})
+                    await writer.drain()
+                    return
+                try:
+                    req_json = json.loads(body_bytes.decode("utf-8", errors="ignore") or "{}")
+                except json.JSONDecodeError:
+                    _send_json(400, {"ok": False, "error": "Malformed JSON body"})
+                    await writer.drain()
+                    return
+                if not isinstance(req_json, dict):
+                    _send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                    await writer.drain()
+                    return
 
                 if path == "/api/bot/action":
                     b_name = str(req_json.get("bot", "")).strip()
@@ -2218,13 +2397,16 @@ async def start_webui_http_server(
                     auto_restart = bool(req_json.get("restart", True))
                     mb = supervisor.bots.get(b_name)
                     safe_bname = re.sub(r"[^a-zA-Z0-9_-]", "", b_name)
+                    if not safe_bname or f"{safe_bname}.py" in CORE_FRAMEWORK_MODULES or safe_bname == "bot_editor":
+                        _send_json(400, {"ok": False, "error": "Invalid or protected bot script name."})
+                        await writer.drain()
+                        return
                     target_path = mb.script_path if mb else os.path.join(supervisor.layout["bots_dir"], f"{safe_bname}.py")
                     try:
                         ast.parse(new_src, filename=target_path)
                     except SyntaxError as syn_err:
                         _send_json(400, {"ok": False, "error": f"SyntaxError on line {syn_err.lineno}: {syn_err.msg}"})
                         await writer.drain()
-                        writer.close()
                         return
                     with open(target_path, "w", encoding="utf-8", newline="\n") as sf:
                         sf.write(new_src)
@@ -2320,6 +2502,7 @@ async def start_webui_http_server(
                 elif path == "/api/memory/mutate":
                     # Upgrade #11 — Memory Salience CRUD Inspector (Pin S:98, Edit, Add, Delete with Zero-PII Firewall)
                     store = str(req_json.get("store", "user_profiles"))
+                    source_file = str(req_json.get("source_file", "")).strip()
                     owner = str(req_json.get("owner", ""))
                     op = str(req_json.get("op", "")).lower()
                     idx = int(req_json.get("index", -1))
@@ -2332,7 +2515,6 @@ async def start_webui_http_server(
                         if not safe_t:
                             _send_json(400, {"ok": False, "error": "Blocked by Zero-PII Security Firewall."})
                             await writer.drain()
-                            writer.close()
                             return
                         packed = pack_salience_fact(
                             safe_t,
@@ -2342,7 +2524,16 @@ async def start_webui_http_server(
                     else:
                         packed = ""
 
+                    # Resolve validated target JSON file inside long_term_memory directory
+                    ltm_base_dir = os.path.dirname(os.path.abspath(user_profiles_file))
+                    resolved_source = ""
+                    if source_file and os.path.basename(source_file) == source_file and source_file.endswith(".json"):
+                        cand_path = os.path.abspath(os.path.join(ltm_base_dir, source_file))
+                        if os.path.dirname(cand_path) == ltm_base_dir and os.path.exists(cand_path):
+                            resolved_source = cand_path
+
                     if store == "user_profiles" and owner:
+                        target_u_file = resolved_source or user_profiles_file
                         def _mut_u(uprof_d):
                             lst = uprof_d.setdefault(owner, [])
                             if op == "delete" and 0 <= idx < len(lst):
@@ -2352,9 +2543,10 @@ async def start_webui_http_server(
                             elif op == "add" and packed:
                                 consolidate_and_append_fact(packed, lst, max_items=35)
                             return uprof_d
-                        update_json_file(user_profiles_file, {}, _mut_u)
+                        update_json_file(target_u_file, {}, _mut_u)
                     else:
-                        target_f = long_term_memory_file if store == "long_term_memory" else general_memory_file
+                        default_f = long_term_memory_file if store == "long_term_memory" else general_memory_file
+                        target_f = resolved_source or default_f
                         def _mut_l(lst):
                             if not isinstance(lst, list):
                                 lst = []
@@ -2382,12 +2574,18 @@ async def start_webui_http_server(
                         elif target_bot in bot_cfg_map:
                             target_files = [bot_cfg_map[target_bot]]
                         else:
-                            # Fuzzy match by display name vs script name
+                            # Exact normalized match first, then substring fallback
                             norm_tb = re.sub(r"[^a-z0-9]", "", target_bot.lower())
                             for bk, fpath in bot_cfg_map.items():
                                 norm_bk = re.sub(r"[^a-z0-9]", "", bk.lower())
-                                if norm_tb == norm_bk or norm_tb in norm_bk or norm_bk in norm_tb:
+                                if norm_tb and norm_tb == norm_bk:
                                     target_files.append(fpath)
+                                    break
+                            if not target_files:
+                                for bk, fpath in bot_cfg_map.items():
+                                    norm_bk = re.sub(r"[^a-z0-9]", "", bk.lower())
+                                    if norm_tb == norm_bk or norm_tb in norm_bk or norm_bk in norm_tb:
+                                        target_files.append(fpath)
                             if not target_files:
                                 target_files = [channel_config_file]
 
@@ -2476,15 +2674,16 @@ async def start_webui_http_server(
                     _send_json(404, {"error": "Unknown endpoint"})
 
                 await writer.drain()
-                writer.close()
                 return
 
             _send_json(404, {"error": "Not found"})
             await writer.drain()
-            writer.close()
         except Exception:
+            pass
+        finally:
             try:
                 writer.close()
+                await writer.wait_closed()
             except Exception:
                 pass
 
@@ -2498,7 +2697,7 @@ async def start_webui_http_server(
 async def async_main():
     parser = argparse.ArgumentParser(description="Discord Multi-Agent AI Supervisor & Web-UI Control Plane")
     parser.add_argument("--bots", nargs="*", help="Explicit bot launcher .py scripts to supervise")
-    parser.add_argument("--host", default=DEFAULT_HOST, help="Localhost bind address (default: 127.0.0.1)")
+    parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=int(os.getenv("ORCHESTRATOR_PORT", "0")), help="Preferred Web-UI port (default: auto 8765..8799)")
     parser.add_argument("--autostart", action="store_true", help="Automatically start all bots on launch (default: False — start via Web-UI)")
     parser.add_argument("--tunnel", action="store_true", help="Automatically start a public HTTPS tunnel (via built-in ssh localhost.run or cloudflared)")
@@ -2641,6 +2840,10 @@ async def async_main():
             await supervisor.stop_bot(b_name, manual=True)
         if web_server:
             web_server.close()
+            try:
+                await web_server.wait_closed()
+            except Exception:
+                pass
         try:
             if os.path.exists(pid_file_path):
                 os.remove(pid_file_path)

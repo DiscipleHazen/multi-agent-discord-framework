@@ -7,7 +7,7 @@ from collections import Counter
 
 from config import (
     STOPWORDS, FACT_HEARSAY_PREFIX_REGEX, THIRD_PARTY_REPORT_REGEX,
-    JSON_EMOJI_REGEX, ERROR_REPLY_STRIP_REGEX, ERROR_REPLY_CAPTURE_REGEX,
+    ERROR_REPLY_STRIP_REGEX, ERROR_REPLY_CAPTURE_REGEX,
     FALLBACK_IMAGE_NOTE_REGEX, IMAGE_DESC_STRIP_REGEX, IMAGE_DESC_EXTRACT_REGEX,
     OVERUSED_MEME_CAPTIONS, SPONTANEOUS_MICRO_MOMENTS, TOPIC_CHANGE_REQUEST_REGEX,
     FIRST_PERSON_SELF_REF_REGEX, LOW_INFORMATION_RETRIEVAL_WORDS,
@@ -78,7 +78,6 @@ INLINE_EMOTE_STRIP_REGEX = re.compile(r'\*[^*]+\*')
 LEADING_EMOTE_STRIP_REGEX = re.compile(r'^\s*\*[^*]+\*\s*')
 SYSTEM_PREFIX_STRIP_REGEX = re.compile(r'^System:\s*', re.IGNORECASE)
 TRY_AGAIN_STRIP_REGEX = re.compile(r'\s*Try again in a moment\.?$', re.IGNORECASE)
-REPLYING_TO_HEADER_STRIP_REGEX = re.compile(r'^\[Replying to [^\n]+\]\s*', re.IGNORECASE)
 SPEAKER_HEADER_STRIP_REGEX = re.compile(r'(?m)^\[[^\]\n]+\]:\s*')
 EMPTY_SPEAKER_TAG_REGEX = re.compile(r'\[[^\]\n]+\]:\s*')
 PARENTHETICAL_SUFFIX_REGEX = re.compile(r'\s*\([^\)]*\)')
@@ -772,6 +771,15 @@ def _extract_saved_rapport_state_full(
     return derived, "Steady", latest_cat, -1
 
 
+def _extract_saved_rapport_tier(existing_facts: list[str]) -> str:
+    """Extracts the previously saved Disposition Tier label from `existing_facts` for hysteresis."""
+    for f_str in (existing_facts or []):
+        m = RAPPORT_ENTRY_REGEX.match(str(f_str).strip())
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
 def _extract_saved_rapport_state(existing_facts: list[str]) -> tuple[int, str, int]:
     """Backwards-compatible 3-tuple wrapper returning `(score, trend, index_in_list)`."""
     sc, tr, _, idx = _extract_saved_rapport_state_full(existing_facts)
@@ -827,8 +835,8 @@ def _apply_affinity_shift(old_score: int, delta: int, trend_hint: str) -> tuple[
     return new_score, new_trend
 
 
-def _format_rapport_entry(score: int, trend: str, catalyst: str = "") -> str:
-    tier = _get_disposition_tier_label(score)
+def _format_rapport_entry(score: int, trend: str, catalyst: str = "", previous_tier: str = "") -> str:
+    tier = _get_disposition_tier_label(score, previous_tier=previous_tier)
     sign_str = f"+{score}" if score > 0 else str(score)
     clean_cat = re.sub(r'[\|\(\)\n]+', ' ', (catalyst or "")).strip()
     if len(clean_cat) > 80:
@@ -929,7 +937,8 @@ def extract_implicit_user_facts_from_message(
     persona_prompt: str = "",
     my_bot_name: str = "",
     is_speaker_bot: bool = False,
-    bot_reply_text: str = ""
+    bot_reply_text: str = "",
+    channel_id: int = 0,
 ) -> list[tuple[str, str]]:
     """
     1. Deterministic safety-net extractor that catches explicit first-person identity
@@ -1018,7 +1027,7 @@ def extract_implicit_user_facts_from_message(
 
     if delta != 0:
         if delta > 0:
-            delta = apply_session_diminishing_returns(0, speaker_name, delta)
+            delta = apply_session_diminishing_returns(channel_id, speaker_name, delta)
         sanitized_extracted.append((speaker_name, f"__RAPPORT_SHIFT__:{delta}|{trend}|{cat_note}"))
 
     return sanitized_extracted
@@ -1071,6 +1080,7 @@ def _upsert_rapport_line_in_list(
     stale temporary grudge notes once the user's rapport recovers (`new_score >= -5`).
     """
     _, _, prev_catalyst, _ = _extract_saved_rapport_state_full(existing_facts)
+    prev_tier = _extract_saved_rapport_tier(existing_facts)
     effective_catalyst = catalyst.strip() if catalyst and catalyst.strip() else prev_catalyst
 
     if new_score >= -5 or "Reconcil" in new_trend or "Recovering" in new_trend or "Warming" in new_trend:
@@ -1086,7 +1096,7 @@ def _upsert_rapport_line_in_list(
         if effective_catalyst and NEGATIVE_FACT_VALENCE_REGEX.search(effective_catalyst) and new_score >= 0:
             effective_catalyst = "Moved past earlier friction through civil conversation"
 
-    formatted = _format_rapport_entry(new_score, new_trend, effective_catalyst)
+    formatted = _format_rapport_entry(new_score, new_trend, effective_catalyst, previous_tier=prev_tier)
     for idx, item in enumerate(existing_facts):
         if RAPPORT_ENTRY_REGEX.match(str(item).strip()):
             existing_facts[idx] = formatted
@@ -1098,7 +1108,8 @@ def consolidate_and_append_fact(
     new_fact: str,
     existing_facts: list[str],
     max_items: int = 35,
-    overlap_threshold: float = 0.55
+    overlap_threshold: float = 0.55,
+    update_rapport: bool = True,
 ) -> bool:
     """
     Smart fact & relationship consolidation:
@@ -1221,7 +1232,7 @@ def consolidate_and_append_fact(
             existing_facts.append(packed_new)
         fact_added_or_updated = True
 
-    if fact_added_or_updated:
+    if fact_added_or_updated and update_rapport:
         f_val = score_learned_fact_valence(plain_new)
         if f_val != 0:
             f_trend = "Warming Up — Shared Lore" if f_val > 0 else "Cooling Down — Negative Fact"
@@ -1245,7 +1256,12 @@ def consolidate_and_append_fact(
     return fact_added_or_updated
 
 
-def find_canonical_username(uname: str, user_profiles: dict, recent_users: set[str]) -> str:
+def find_canonical_username(
+    uname: str,
+    user_profiles: dict,
+    recent_users: set[str],
+    allow_prefix: bool = True,
+) -> str:
     """
     Resolves a username or nickname (including display names with parenthetical pronouns
     like 'Sam (Tam/Tamself)' vs 'Sam') to its canonical key in `user_profiles` or `recent_users`.
@@ -1273,28 +1289,32 @@ def find_canonical_username(uname: str, user_profiles: dict, recent_users: set[s
             if ru and _extract_base_username(str(ru)) == clean_base:
                 return str(ru)
 
-    # 3. Safe prefix match (never merge possessive names or distinct multi-word character names)
+    # 3. Safe prefix match (never merge possessive names, short <4 char names, or distinct multi-word character names)
     _generic_name_suffixes = {"bot", "ai", "app", "the", "official"}
     clean_sig_words = [w for w in clean_base.split() if w not in _generic_name_suffixes]
-    if len(clean_base) >= 4 and "'s" not in clean_base and "’s" not in clean_base:
+    if allow_prefix and len(clean_base) >= 4 and "'s" not in clean_base and "’s" not in clean_base:
         for existing in user_profiles.keys():
             ex_base = _extract_base_username(str(existing))
-            if "'s" in ex_base or "’s" in ex_base:
+            if len(ex_base) < 4 or "'s" in ex_base or "’s" in ex_base:
                 continue
             ex_sig_words = [w for w in ex_base.split() if w not in _generic_name_suffixes]
             if len(clean_sig_words) != len(ex_sig_words) and (len(clean_sig_words) > 1 or len(ex_sig_words) > 1):
                 continue
-            if ex_base.startswith(clean_base) or clean_base.startswith(ex_base):
+            if (ex_base.startswith(clean_base) and (len(ex_base) == len(clean_base) or ex_base[len(clean_base)] == " ")) or (
+                clean_base.startswith(ex_base) and (len(clean_base) == len(ex_base) or clean_base[len(ex_base)] == " ")
+            ):
                 return str(existing)
         for ru in recent_users:
             if ru:
                 ru_base = _extract_base_username(str(ru))
-                if "'s" in ru_base or "’s" in ru_base:
+                if len(ru_base) < 4 or "'s" in ru_base or "’s" in ru_base:
                     continue
                 ru_sig_words = [w for w in ru_base.split() if w not in _generic_name_suffixes]
                 if len(clean_sig_words) != len(ru_sig_words) and (len(clean_sig_words) > 1 or len(ru_sig_words) > 1):
                     continue
-                if ru_base.startswith(clean_base) or clean_base.startswith(ru_base):
+                if (ru_base.startswith(clean_base) and (len(ru_base) == len(clean_base) or ru_base[len(clean_base)] == " ")) or (
+                    clean_base.startswith(ru_base) and (len(clean_base) == len(ru_base) or clean_base[len(ru_base)] == " ")
+                ):
                     return str(ru)
 
     return clean
@@ -1706,7 +1726,7 @@ def build_active_user_context_block(
         sp_entries = base_to_facts.get(speaker_base, [])
         live_sc, live_tr, live_cat, had_fric = _compute_live_user_rapport(speaker_base, sp_entries, is_active_speaker=True)
         speaker_live_sc = live_sc
-        tier_label = _get_disposition_tier_label(live_sc)
+        tier_label = _get_disposition_tier_label(live_sc, previous_tier=_extract_saved_rapport_tier(sp_entries))
         sp_archetype = _derive_relationship_archetype(
             live_sc, live_tr, is_fellow_bot=is_speaker_fellow_bot, had_past_friction=had_fric
         )
@@ -1742,7 +1762,7 @@ def build_active_user_context_block(
         u_sc, u_tr, u_cat, u_had_fric = _compute_live_user_rapport(b_name, u_entries, is_active_speaker=False)
         if not u_entries and not is_explicitly_mentioned and not is_rel_query and u_sc == 0 and not u_cat:
             continue
-        u_tier = _get_disposition_tier_label(u_sc)
+        u_tier = _get_disposition_tier_label(u_sc, previous_tier=_extract_saved_rapport_tier(u_entries))
         u_arch = _derive_relationship_archetype(u_sc, u_tr, is_fellow_bot=is_fellow_b, had_past_friction=u_had_fric)
         u_sign = f"+{u_sc}" if u_sc > 0 else str(u_sc)
         u_facts = _pick_relevant_user_facts(
@@ -2227,14 +2247,13 @@ def build_api_messages_from_history(
     stock phrases, bio example quotes, overused topic nouns, and meme captions to
     prevent repetitive loops, and injecting organic human-like spontaneity cues.
     """
-    api_messages = [dynamic_system]
+    api_messages = [dict(dynamic_system)]
     seen_msg_ids = set()
     own_recent_openers = []
     own_recent_texts = []
     recent_human_texts = []
     own_emote_counter = Counter()
     recent_meme_captions = []
-    active_human_speakers = []
     bot_name_lower = bot_display_name.lower()
     last_msg_ts: float | None = None
 
@@ -2341,8 +2360,6 @@ def build_api_messages_from_history(
             other_text = content
             author_name = msg.get("author_name", "User")
             if not msg.get("author_is_bot"):
-                if author_name and author_name not in active_human_speakers:
-                    active_human_speakers.append(author_name)
                 if idx >= len(raw_history) - 8:
                     recent_human_texts.append(other_text)
 

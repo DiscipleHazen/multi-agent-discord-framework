@@ -52,7 +52,7 @@ OG_IMAGE_REGEX_2 = re.compile(
 # 2. MEMORY TAGS, HEARSAY FILTERING, RELATIONSHIP & IDF RETRIEVAL CONSTANTS
 # ==============================================================================
 LEARN_USER_EXTRACT_REGEX = re.compile(
-    r'(?:!LEARN_USER|\[LEARN_USER)\s*[|:]\s*([^\|\n:—\-]+?)\s*(?:\||:\s+|\s+[\-—]\s+)\s*([^\]\n]+)\]?',
+    r'(?:!LEARN_USER|\[LEARN_USER)\s*[|:]\s*([^\|\n:—]+?)\s*(?:\||:\s+|\s+[\-—]\s+)\s*([^\]\n]+)\]?',
     re.IGNORECASE
 )
 LEARN_USER_STRIP_REGEX = re.compile(
@@ -321,6 +321,15 @@ MEME_PLACEHOLDER_REGEX = re.compile(
     r'^(?:short\s+)?(?:top|bottom)?\s*(?:text|caption|punchline|setup|line|header|footer|quote)?\s*[12]?\s*$',
     re.IGNORECASE
 )
+MEME_PLACEHOLDER_SET = frozenset({
+    "top text", "bottom text", "top caption", "bottom caption",
+    "short top caption", "short bottom punchline", "bottom punchline",
+    "short top text", "short bottom text", "caption 1", "caption 2",
+    "text 1", "text 2", "setup", "punchline", "insert top text",
+    "insert bottom text", "insert caption", "none", "n/a", "null",
+    "empty", "no text", "no caption", "blank", "witty setup line",
+    "witty punchline", "setup line", "punchline caption", "setup caption"
+})
 
 # Explicit user media intent detection (handles natural phrasing & typos like "generate and image of")
 EXPLICIT_MEME_REQ_REGEX = re.compile(

@@ -293,6 +293,7 @@ async def post_with_backoff(
 
                 p_toks = 0
                 c_toks = 0
+                empty_chat_reason = None
                 ctype = res.headers.get("Content-Type", "").lower()
                 if "application/json" in ctype:
                     try:
@@ -302,6 +303,26 @@ async def post_with_backoff(
                             if isinstance(usage_d, dict):
                                 p_toks = int(usage_d.get("prompt_tokens", 0) or 0)
                                 c_toks = int(usage_d.get("completion_tokens", 0) or 0)
+                            choices = parsed_json.get("choices")
+                            if isinstance(choices, list):
+                                if not choices:
+                                    empty_chat_reason = "empty choices list"
+                                elif isinstance(choices[0], dict) and isinstance(choices[0].get("message"), dict):
+                                    first_choice = choices[0]
+                                    msg_d = first_choice["message"]
+                                    content_val = msg_d.get("content")
+                                    has_text = (
+                                        (isinstance(content_val, str) and bool(content_val.strip()))
+                                        or (isinstance(content_val, list) and bool(content_val))
+                                    )
+                                    has_tools = bool(msg_d.get("tool_calls") or msg_d.get("function_call"))
+                                    if not has_text and not has_tools:
+                                        fin_r = first_choice.get("finish_reason") or "unknown"
+                                        has_reasoning = bool(msg_d.get("reasoning_content") or msg_d.get("reasoning"))
+                                        empty_chat_reason = (
+                                            f"empty message.content (finish_reason={fin_r}"
+                                            + (", reasoning_only=True)" if has_reasoning else ")")
+                                        )
                     except Exception:
                         reset_next = True
                         record_model_outcome(circuit_key, success=False, elapsed_sec=req_elapsed)
@@ -310,6 +331,22 @@ async def post_with_backoff(
                         print(f"[{bot_name}] [WARN] Truncated/corrupt JSON in HTTP 200 from {endpoint_label}; retrying ({attempt + 1}/{effective_retries})...")
                         await asyncio.sleep(1.2 * (attempt + 1) + random.uniform(0.08, 0.3))
                         continue
+
+                if empty_chat_reason:
+                    record_model_outcome(
+                        circuit_key, success=False, elapsed_sec=req_elapsed,
+                        prompt_tokens=p_toks, completion_tokens=c_toks
+                    )
+                    if glitch_tracker is not None:
+                        glitch_tracker.append(f"{empty_chat_reason} on attempt {attempt + 1}")
+                    print(
+                        f"[{bot_name}] [WARN] Empty completion from {endpoint_label} ({empty_chat_reason}); "
+                        f"attempt {attempt + 1}/{effective_retries}."
+                    )
+                    if attempt + 1 < effective_retries:
+                        await asyncio.sleep(1.2 * (attempt + 1) + random.uniform(0.08, 0.3))
+                        continue
+                    return res
 
                 record_model_outcome(
                     circuit_key, success=True, elapsed_sec=req_elapsed,
@@ -320,9 +357,9 @@ async def post_with_backoff(
             if res.status_code in RETRYABLE_HTTP_STATUSES:
                 if glitch_tracker is not None:
                     glitch_tracker.append(f"HTTP {res.status_code} on attempt {attempt + 1}")
+                record_model_outcome(circuit_key, success=False, elapsed_sec=req_elapsed)
                 if res.status_code in SOCKET_RESET_STATUSES:
                     reset_next = True
-                    record_model_outcome(circuit_key, success=False, elapsed_sec=req_elapsed)
                 if attempt + 1 >= effective_retries:
                     break
                 retry_after = res.headers.get("Retry-After")
@@ -341,6 +378,8 @@ async def post_with_backoff(
                 print(f"[{bot_name}] [HTTP {res.status_code}] Retrying in {wait_time:.1f}s ({attempt + 1}/{effective_retries})...")
                 await asyncio.sleep(wait_time)
             else:
+                if res.status_code >= 400:
+                    record_model_outcome(circuit_key, success=False, elapsed_sec=req_elapsed)
                 if glitch_tracker is not None:
                     glitch_tracker.append(f"HTTP {res.status_code}")
                 return res
@@ -409,22 +448,28 @@ def _is_pid_alive(pid: int) -> bool:
 
 def _is_lockfile_stale_or_dead(lock_path: str, max_age: float = 3.5) -> bool:
     """
-    Checks if a `.lock` file is either older than `max_age` seconds OR owned by
-    a process ID that has already terminated (enabling 0ms dead-lock recovery).
+    Checks if a `.lock` file is owned by a process ID that has already terminated
+    (enabling 0ms dead-lock recovery), or if it has exceeded its staleness age.
+    If the owning PID is confirmed alive, requires a higher safety ceiling before
+    force-evicting so a slow but healthy writer is never clobbered mid-write.
     """
     try:
         if not os.path.exists(lock_path):
             return False
         age = time.time() - os.path.getmtime(lock_path)
-        if age > max_age:
-            return True
+        pid_alive = None
         if age > 0.08:
             with open(lock_path, "r", encoding="utf-8", errors="ignore") as f:
                 raw = f.read(64).strip()
             if "|" in raw:
                 pid_str = raw.split("|", 1)[0].strip()
-                if pid_str.isdigit() and not _is_pid_alive(int(pid_str)):
-                    return True
+                if pid_str.isdigit():
+                    pid_alive = _is_pid_alive(int(pid_str))
+                    if not pid_alive:
+                        return True
+        effective_max_age = max(max_age, 15.0) if pid_alive is True else max_age
+        if age > effective_max_age:
+            return True
     except Exception:
         pass
     return False
@@ -454,9 +499,24 @@ class FileLock:
                 return self
             except FileExistsError:
                 try:
-                    if _is_lockfile_stale_or_dead(self.lock_file, max_age=3.5):
-                        os.remove(self.lock_file)
-                        continue
+                    st_before = os.stat(self.lock_file)
+                    if _is_lockfile_stale_or_dead(self.lock_file, max_age=self.timeout):
+                        st_after = os.stat(self.lock_file)
+                        if (
+                            st_before.st_ino == st_after.st_ino
+                            and getattr(st_before, "st_mtime_ns", st_before.st_mtime)
+                            == getattr(st_after, "st_mtime_ns", st_after.st_mtime)
+                        ):
+                            stale_tmp = f"{self.lock_file}.stale.{os.getpid()}.{threading.get_ident()}"
+                            try:
+                                os.rename(self.lock_file, stale_tmp)
+                                try:
+                                    os.remove(stale_tmp)
+                                except Exception:
+                                    pass
+                            except FileNotFoundError:
+                                pass
+                            continue
                 except Exception:
                     pass
                 if (time.monotonic() - start) >= self.timeout:
@@ -527,6 +587,9 @@ def _store_in_mem_cache(abs_path: str, sig: tuple[int, int], data, serialized_st
         _JSON_MEM_CACHE[abs_path] = (sig[0], sig[1], copy.deepcopy(data), serialized_str)
 
 
+_READ_FAILED = object()
+
+
 def _read_json_unlocked(abs_path: str, default_val, retries: int = 5, return_serialized: bool = False):
     if not os.path.exists(abs_path):
         empty_copy = copy.deepcopy(default_val)
@@ -559,8 +622,9 @@ def _read_json_unlocked(abs_path: str, default_val, retries: int = 5, return_ser
         except Exception:
             time.sleep(random.uniform(0.004, 0.015))
 
+    print(f"[CORE_SYSTEM] [WARN] Failed to read/parse existing JSON file '{abs_path}' after {retries} retries; preserving file on disk.")
     fallback_copy = copy.deepcopy(default_val)
-    return (fallback_copy, None) if return_serialized else fallback_copy
+    return (fallback_copy, _READ_FAILED) if return_serialized else fallback_copy
 
 
 def _write_json_unlocked(abs_path: str, data, retries: int = 5, pre_serialized: str | None = None) -> bool:
@@ -628,8 +692,11 @@ def save_json_file(data, file_name: str, retries: int = 5):
     if dir_name:
         os.makedirs(dir_name, exist_ok=True)
 
-    with FileLock(abs_path):
-        _write_json_unlocked(abs_path, data, retries=retries)
+    with FileLock(abs_path) as lock:
+        if not lock.acquired:
+            print(f"[CORE_SYSTEM] [WARN] Lock timeout saving '{abs_path}'; aborting unlocked write to prevent corruption.")
+            return False
+        return _write_json_unlocked(abs_path, data, retries=retries)
 
 
 def update_json_file(file_name: str, default_val, mutator_fn):
@@ -643,8 +710,15 @@ def update_json_file(file_name: str, default_val, mutator_fn):
     if dir_name:
         os.makedirs(dir_name, exist_ok=True)
 
-    with FileLock(abs_path):
+    with FileLock(abs_path) as lock:
+        if not lock.acquired:
+            print(f"[CORE_SYSTEM] [WARN] Lock timeout updating '{abs_path}'; skipping mutation to prevent corruption.")
+            return _read_json_unlocked(abs_path, default_val)
+
         data, prev_serialized = _read_json_unlocked(abs_path, default_val, return_serialized=True)
+        if prev_serialized is _READ_FAILED:
+            return data
+
         updated_data = mutator_fn(data)
         if updated_data is not None:
             data = updated_data
