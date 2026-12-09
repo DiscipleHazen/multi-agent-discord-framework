@@ -42,7 +42,7 @@ from memory_and_context import (
 # ==============================================================================
 # ORCHESTRATOR CONSTANTS, FINOPS PRICING MATRIX & PORT AUTO-SCANNER
 # ==============================================================================
-DEFAULT_HOST = "0.0.0.0"
+DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT_START = 8765
 DEFAULT_PORT_END = 8799
 
@@ -1219,8 +1219,113 @@ def compute_finops_and_model_health_matrix(shared_cache_data: dict) -> dict:
 
 
 # ==============================================================================
-# SOCIAL GRAPH & MEMORY SALIENCE AGGREGATOR FOR WEB-UI CONTROL PLANE
+# CANONICAL BOT IDENTITY & SOCIAL GRAPH AGGREGATOR FOR WEB-UI CONTROL PLANE
 # ==============================================================================
+def normalize_canonical_bot_id(raw_name: str) -> str:
+    """Normalizes script stems, aliases, and display names (e.g. 'peter_griffin_bot', 'Peter Griffin') to 'peter_griffin'."""
+    base = _extract_base_username(raw_name or "")
+    if not base:
+        return ""
+    s = re.sub(r"[^a-z0-9]+", "_", base.lower()).strip("_")
+    if s.endswith("_bot") and len(s) > 4:
+        s = s[:-4].strip("_")
+    elif s.endswith("bot") and len(s) > 4 and "_" not in s:
+        s = s[:-3].strip("_")
+    return s or re.sub(r"[^a-z0-9]+", "_", base.lower()).strip("_")
+
+
+def build_canonical_bot_roster(
+    supervisor_bots: dict,
+    active_bots_reg: dict | None = None,
+) -> tuple[dict[str, dict], dict[str, str], set[str]]:
+    """
+    Builds a single canonical bot roster keyed by canonical ID:
+    - Merges script names (`peter_griffin_bot`) with live Discord display names (`Peter Griffin`).
+    - Excludes stale/deleted bots in `_active_bots` that are no longer in `supervisor_bots`.
+    Returns `(canonical_bots, alias_to_canon_bot, stale_bot_norms)`.
+    """
+    canonical_bots: dict[str, dict] = {}
+    alias_to_canon_bot: dict[str, str] = {}
+
+    for mb_key, mb_obj in (supervisor_bots or {}).items():
+        script_stem = os.path.splitext(os.path.basename(getattr(mb_obj, "script_path", "") or mb_key))[0]
+        c_id = normalize_canonical_bot_id(mb_key) or normalize_canonical_bot_id(script_stem)
+        if not c_id:
+            continue
+        pretty = re.sub(r"_bot$", "", str(mb_key), flags=re.IGNORECASE).replace("_", " ").strip().title() or str(mb_key)
+        entry = canonical_bots.setdefault(c_id, {
+            "id": c_id,
+            "display_name": pretty,
+            "aliases": set(),
+        })
+        entry["aliases"].update({
+            str(mb_key).lower(),
+            script_stem.lower(),
+            _extract_base_username(str(mb_key)),
+            _extract_base_username(script_stem),
+            c_id,
+        })
+
+    for _, b_info in (active_bots_reg or {}).items():
+        if not isinstance(b_info, dict):
+            continue
+        disp = str(b_info.get("display_name", "") or "").strip()
+        if not disp:
+            continue
+        b_c_id = normalize_canonical_bot_id(disp)
+        if not b_c_id:
+            continue
+        matched_cid = b_c_id if b_c_id in canonical_bots else None
+        if matched_cid is None:
+            disp_compact = re.sub(r"[^a-z0-9]", "", b_c_id)
+            for existing_cid in canonical_bots:
+                ex_compact = re.sub(r"[^a-z0-9]", "", existing_cid)
+                if disp_compact and ex_compact and (disp_compact == ex_compact or disp_compact in ex_compact or ex_compact in disp_compact):
+                    matched_cid = existing_cid
+                    break
+        if matched_cid is None:
+            continue
+        entry = canonical_bots[matched_cid]
+        entry["display_name"] = disp
+        entry["aliases"].update({disp.lower(), _extract_base_username(disp), b_c_id})
+        for al in (b_info.get("aliases") or []):
+            if al:
+                entry["aliases"].add(str(al).strip().lower())
+
+    for c_id, info in canonical_bots.items():
+        for al in info["aliases"]:
+            if al:
+                alias_to_canon_bot[al] = c_id
+                alias_to_canon_bot[normalize_canonical_bot_id(al)] = c_id
+
+    stale_bot_norms: set[str] = set()
+    for _, b_info in (active_bots_reg or {}).items():
+        if isinstance(b_info, dict) and b_info.get("display_name"):
+            disp = str(b_info["display_name"]).strip()
+            if not resolve_canonical_bot_id(disp, alias_to_canon_bot):
+                stale_bot_norms.add(normalize_canonical_bot_id(disp))
+                stale_bot_norms.add(_extract_base_username(disp))
+    if not resolve_canonical_bot_id("Furry Bot", alias_to_canon_bot):
+        stale_bot_norms.update({"furry", "furry_bot", "furry bot"})
+
+    return canonical_bots, alias_to_canon_bot, stale_bot_norms
+
+
+def resolve_canonical_bot_id(name: str, alias_to_canon_bot: dict[str, str]) -> str:
+    low = (name or "").strip().lower()
+    if not low or not alias_to_canon_bot:
+        return ""
+    if low in alias_to_canon_bot:
+        return alias_to_canon_bot[low]
+    base = _extract_base_username(low)
+    if base in alias_to_canon_bot:
+        return alias_to_canon_bot[base]
+    normed = normalize_canonical_bot_id(low)
+    if normed in alias_to_canon_bot:
+        return alias_to_canon_bot[normed]
+    return ""
+
+
 def build_control_plane_state_snapshot(
     supervisor: "MultiBotSupervisor",
     shared_cache_file: str,
@@ -1301,34 +1406,26 @@ def build_control_plane_state_snapshot(
                     if isinstance(cv, dict) and not str(ck).startswith("guild_welcome_"):
                         ch_configs.setdefault(str(ck), {}).update(cv)
 
-    # 1. Social Graph Nodes & Signed Directed Edges (Multi-Bot Source-Aware + Persona-Bio Seeded!)
+    # 1. Social Graph Nodes & Signed Directed Edges (Canonical Bot IDs + Real Discord Display Names + Pruned Roster)
     active_bots_reg = scache.get("_active_bots", {}) if isinstance(scache.get("_active_bots"), dict) else {}
-    bot_names = [
-        str(info.get("display_name", "")).strip()
-        for info in active_bots_reg.values()
-        if isinstance(info, dict) and info.get("display_name")
-    ]
-    for mb_name in supervisor.bots.keys():
-        if not any(mb_name.lower().replace("_", "") in bn.lower().replace(" ", "").replace("'", "") for bn in bot_names):
-            bot_names.append(mb_name)
+    canonical_bots, alias_to_canon_bot, stale_bot_norms = build_canonical_bot_roster(
+        supervisor.bots, active_bots_reg
+    )
 
     nodes_map: dict[str, dict] = {}
     bot_key_to_disp: dict[str, str] = {}
-    for bn in bot_names:
-        b_key = _extract_base_username(bn)
-        if b_key:
-            bot_key_to_disp[b_key] = bn
-            nodes_map[b_key] = {"id": b_key, "label": bn, "type": "bot", "affinity_avg": 0}
+    for c_id, info in canonical_bots.items():
+        disp = info["display_name"]
+        bot_key_to_disp[c_id] = disp
+        nodes_map[c_id] = {"id": c_id, "label": disp, "type": "bot", "affinity_avg": 0}
 
     def _match_bot_source(b_key: str) -> tuple[dict, str]:
-        """Finds the matching `<bot>_user_profiles.json` dict and persona prompt for `b_key`."""
+        """Finds the matching `<bot>_user_profiles.json` dict and persona prompt for canonical `b_key`."""
         norm_b = re.sub(r"[^a-z0-9]", "", b_key.lower())
         best_prof = {}
         best_prompt = ""
-        # Exact normalized match first
         for p_k, p_dict in per_bot_uprof.items():
-            norm_pk = re.sub(r"[^a-z0-9]", "", p_k.lower())
-            if norm_pk and norm_pk == norm_b:
+            if resolve_canonical_bot_id(p_k, alias_to_canon_bot) == b_key or re.sub(r"[^a-z0-9]", "", p_k.lower()) == norm_b:
                 best_prof = p_dict
                 break
         if not best_prof:
@@ -1338,8 +1435,7 @@ def build_control_plane_state_snapshot(
                     best_prof = p_dict
                     break
         for pr_k, pr_txt in per_bot_prompts.items():
-            norm_prk = re.sub(r"[^a-z0-9]", "", pr_k.lower())
-            if norm_prk and norm_prk == norm_b:
+            if resolve_canonical_bot_id(pr_k, alias_to_canon_bot) == b_key or re.sub(r"[^a-z0-9]", "", pr_k.lower()) == norm_b:
                 best_prompt = pr_txt
                 break
         if not best_prompt:
@@ -1353,7 +1449,6 @@ def build_control_plane_state_snapshot(
     edges = []
     seen_edge_pairs: set[tuple[str, str]] = set()
 
-    # Build directed edges from EACH bot to every human regular AND every fellow bot
     all_human_targets = [
         k for k in (uprof or {}).keys()
         if isinstance(k, str) and not k.startswith("_")
@@ -1363,11 +1458,10 @@ def build_control_plane_state_snapshot(
         if not src_uprof_dict and len(bot_key_to_disp) == 1:
             src_uprof_dict = uprof
 
-        # Candidate targets for this bot: all humans in its profile + all other active bots
-        candidate_targets = list(src_uprof_dict.keys())
-        for other_b_disp in bot_names:
-            if _extract_base_username(other_b_disp) != src_b_key and other_b_disp not in candidate_targets:
-                candidate_targets.append(other_b_disp)
+        candidate_targets = [k for k in src_uprof_dict.keys() if isinstance(k, str) and not k.startswith("_")]
+        for other_cid, other_disp in bot_key_to_disp.items():
+            if other_cid != src_b_key and other_disp not in candidate_targets:
+                candidate_targets.append(other_disp)
         for h_t in all_human_targets:
             if h_t not in candidate_targets and h_t in src_uprof_dict:
                 candidate_targets.append(h_t)
@@ -1375,15 +1469,21 @@ def build_control_plane_state_snapshot(
         for target_user in candidate_targets:
             if not isinstance(target_user, str) or target_user.startswith("_"):
                 continue
-            t_key = _extract_base_username(target_user)
-            if not t_key or t_key == src_b_key or (src_b_key, t_key) in seen_edge_pairs:
+            resolved_bot_cid = resolve_canonical_bot_id(target_user, alias_to_canon_bot)
+            t_key = resolved_bot_cid if resolved_bot_cid else _extract_base_username(target_user)
+            if not t_key or t_key == src_b_key:
+                continue
+            if not resolved_bot_cid and (normalize_canonical_bot_id(target_user) in stale_bot_norms or t_key in stale_bot_norms):
+                continue
+            if (src_b_key, t_key) in seen_edge_pairs:
                 continue
             facts_list = src_uprof_dict.get(target_user, [])
             if not isinstance(facts_list, list):
                 facts_list = []
-            is_bot_target = (t_key in bot_key_to_disp) or any(_extract_base_username(bn) == t_key for bn in bot_names)
+            is_bot_target = bool(resolved_bot_cid)
+            disp_label = bot_key_to_disp.get(t_key, target_user) if is_bot_target else target_user
             sc, tr, cat, _ = _extract_saved_rapport_state_full(
-                facts_list, persona_prompt=src_bio_prompt, target_name=target_user
+                facts_list, persona_prompt=src_bio_prompt, target_name=disp_label
             )
             if sc == 0 and not facts_list and not cat:
                 continue
@@ -1394,7 +1494,7 @@ def build_control_plane_state_snapshot(
                 t_key,
                 {
                     "id": t_key,
-                    "label": bot_key_to_disp.get(t_key, target_user),
+                    "label": disp_label,
                     "type": "bot" if is_bot_target else "human",
                     "affinity": sc,
                     "tier": tier,
@@ -1409,7 +1509,7 @@ def build_control_plane_state_snapshot(
                 "source": src_b_key,
                 "target": t_key,
                 "source_label": src_b_disp,
-                "target_label": bot_key_to_disp.get(t_key, target_user),
+                "target_label": disp_label,
                 "weight": sc,
                 "tier": tier,
                 "archetype": arch,
@@ -2687,7 +2787,11 @@ async def start_webui_http_server(
             except Exception:
                 pass
 
-    server = await asyncio.start_server(_handle_client, host, port)
+    # Strictly lock Web-UI HTTP server to loopback 127.0.0.1 (never 0.0.0.0)
+    bind_host = "127.0.0.1"
+    if admin_token:
+        os.environ["WEBUI_ADMIN_TOKEN"] = admin_token.strip()
+    server = await asyncio.start_server(_handle_client, bind_host, port)
     return server
 
 
@@ -2730,21 +2834,19 @@ async def async_main():
     channel_config_file = layout["channel_config_file"]
 
     web_server = None
+    bind_host = "127.0.0.1"
     if not args.no_webui:
         admin_token = ensure_webui_admin_token(layout["env_file"])
-        bound_port = args.port if args.port > 0 else find_free_localhost_port(args.host, DEFAULT_PORT_START, DEFAULT_PORT_END)
-        lan_ip = get_lan_ip_address()
+        bound_port = args.port if args.port > 0 else find_free_localhost_port(bind_host, DEFAULT_PORT_START, DEFAULT_PORT_END)
         public_url = os.getenv("WEBUI_PUBLIC_URL", "").strip().rstrip("/")
         local_url = f"http://127.0.0.1:{bound_port}"
-        lan_url = f"http://{lan_ip}:{bound_port}"
 
         def _save_webui_info(c_data):
             c_data["_webui_control_plane_info"] = {
                 "local_url": local_url,
-                "lan_url": lan_url,
                 "public_url": public_url,
                 "port": bound_port,
-                "host": args.host,
+                "host": bind_host,
                 "updated_at": time.time(),
             }
             return c_data
@@ -2753,7 +2855,7 @@ async def async_main():
 
         web_server = await start_webui_http_server(
             supervisor=supervisor,
-            host=args.host,
+            host=bind_host,
             port=bound_port,
             shared_cache_file=shared_cache_file,
             user_profiles_file=user_profiles_file,
@@ -2763,8 +2865,8 @@ async def async_main():
             admin_token=admin_token,
         )
         print("=" * 78)
-        print(f"🚀 DISCORD MULTI-AGENT CONTROL PLANE ONLINE: {local_url}")
-        print(f"   • LAN / Admin Magic Link: {lan_url}/?token={admin_token}")
+        print(f"🚀 DISCORD MULTI-AGENT CONTROL PLANE ONLINE: {local_url}/?token={admin_token}")
+        print(f"   • Admin Access Token:     {admin_token}")
         if public_url:
             print(f"   • Public Tunnel Magic Link: {public_url}/?token={admin_token}")
         print(f"   • Discord Admin Command:  Type '@BotName admin webui' in Discord for a 1-click link!")
@@ -2807,13 +2909,19 @@ async def async_main():
             json.dump({
                 "pid": os.getpid(),
                 "port": bound_port if not args.no_webui else 0,
-                "host": args.host,
+                "host": bind_host,
                 "local_url": local_url if not args.no_webui else "",
-                "lan_url": lan_url if not args.no_webui else "",
                 "started_at": time.time(),
             }, pf)
     except Exception:
         pass
+
+    # Ignore SIGHUP so exiting an SSH/WSL terminal never kills the background daemon
+    if hasattr(signal, "SIGHUP"):
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        except Exception:
+            pass
 
     # Register SIGTERM handler so `kill -TERM <pid>` on Linux/SSH cleanly stops all child bots before exiting
     try:

@@ -290,12 +290,12 @@ def build_universal_media_instructions(
         "### HUMAN-LIKE SPONTANEITY, EVOLVING RELATIONSHIPS & CONVERSATIONAL AGENCY",
         "- **FEEL LIKE A REAL PERSON IN DISCORD**: You are an autonomous, living personality hanging out in the server—not a scripted command bot. Vary your rhythm naturally: sometimes drop a razor-sharp 1-sentence remark, a specific observation about a background detail, or a follow-up question; other times go into a fuller rant or story when the topic warrants it.",
         "- **LIVING RELATIONSHIPS WITH USERS & FELLOW BOTS**: Let your attitude toward each human regular and each fellow bot evolve organically based on your shared history, `Disposition Tier`, `Relationship Archetype`, and `Recent Relationship Catalyst`:\n"
-        "  1. **Play Favorites & Show Social Contrast**: Treat your `Trusted Inner Circle` and `Bonded Companions` with noticeably more warmth, loyalty, inside-joke callbacks, and indulgence than unfamiliar newcomers or prickly rivals.\n"
+        "  1. **Play Favorites & Show Social Contrast**: Treat your `Inner Circle` and `Warm & Comfortable` friends with noticeably more warmth, inside-joke callbacks, and quiet loyalty than unfamiliar faces or `Hostile & Petty` / `Salty & Snippy` rivals.\n"
         "  2. **Dynamic Inter-Bot Chemistry**: Treat other bots in the channel as real co-stars with their own quirks—banter with allies, spar wittily with comedic foils/rivals, and defend companions you are fond of when someone is rude to them.\n"
         "  3. **Earn & Thaw Naturally**: Never hold permanent grudges when someone apologizes, offers a peace offering/treat, or shifts to genuine, civil conversation.",
-        "- **NATURAL DISCORD CHAT (NO NOVEL QUOTES OR BIO PARROTING)**: Write your spoken dialogue directly as normal chat text—NEVER wrap your sentences in quotation marks (`\"...\"`), and NEVER copy-paste sample quotes from your character bio!",
+        "- **NATURAL DISCORD CHAT (NO NOVEL QUOTES, EM-DASHES, OR ROBOTIC SIGN-OFFS)**: Write your spoken dialogue directly as normal Discord chat text. NEVER wrap sentences in quotation marks (`\"...\"`), NEVER use em-dashes (`—`), NEVER mirror a user's question back at them, and NEVER use robotic sign-offs like \"what's cookin'?\", \"how can I help?\", or \"anything else?\".",
         "- **STRICT PERSONA & SPEECH-STYLE ISOLATION (NEVER CONFUSE YOURSELF WITH OTHER BOTS)**: Other bots in the server are completely separate characters with their own species, roles, and speech rules. NEVER mimic or adopt another bot's speech restrictions or vocalizations, and NEVER think messages sent by another bot were sent by you!",
-        "- **DROP FORMULAIC TEMPLATES**: Never start every message with the exact same `*emote* oh look... *emote* ... *emote*` three-part template. Use at most 1–2 physical `*emotes*` when they genuinely add comedy or attitude, or skip stage directions entirely and let your word choice carry your voice.",
+        "- **DROP FORMULAIC TEMPLATES & STAGE DIRECTIONS**: Never use `*asterisk actions*` on every turn—restrict `*action*` text strictly to rare comedic moments (0 on most replies). Let your word choice and timing carry your voice.",
         "- **READ THE ROOM & PIVOT CLEANLY**: When a joke has already been made or a user asks to change the subject, pivot 100% to a fresh topic immediately. Never apologize for a repetitive joke while repeating that exact same joke in the next breath!",
         "- **SPONTANEOUS AUTONOMY (DON'T SPAM MEDIA EVERY TURN)**: Choose selectively when a moment is funnier with pure text, when to sketch/snap a spontaneous `[IMAGE_GEN:]`, when to drop a captioned `[MEME_GEN:]` roast, or when to send a dramatic `[VOICE_MSG:]`. If you just generated an image or meme on your previous turn, reply with pure text unless explicitly asked for another visual.",
         "",
@@ -400,7 +400,7 @@ def register_active_bot(
             and existing.get("display_name") == clean_name
             and existing.get("aliases") == sorted_aliases
             and existing.get("keywords") == norm_keywords
-            and (now_ts - float(existing.get("last_seen", 0) or 0)) < 1800.0
+            and (now_ts - float(existing.get("last_seen", 0) or 0)) < 60.0
         ):
             return cache_data
 

@@ -162,9 +162,11 @@ class TestSubconsciousAndMemoryRAG(unittest.TestCase):
         self.assertGreater(pos_shift, 0)
         self.assertLess(neg_shift, 0)
 
-        # Schmitt-Trigger Hysteresis (#7)
-        tier_stay = subconscious_engine.get_disposition_tier_with_hysteresis(48, previous_tier="Trusted Inner Circle")
-        self.assertEqual(tier_stay, "Trusted Inner Circle")
+        # Schmitt-Trigger Hysteresis (+-3 around -60, -20, +20, +60)
+        tier_stay = subconscious_engine.get_disposition_tier_with_hysteresis(58, previous_tier="Inner Circle")
+        self.assertEqual(tier_stay, "Inner Circle")
+        tier_drop = subconscious_engine.get_disposition_tier_with_hysteresis(55, previous_tier="Inner Circle")
+        self.assertEqual(tier_drop, "Warm & Comfortable")
 
         # Kolmogorov Complexity zlib NCD Anti-Loop (#6)
         loop_texts = [
@@ -605,6 +607,139 @@ class TestMainBotAndOrchestrator(unittest.TestCase):
             )
         self.assertEqual(desc, "[Attached Media Description: A blue square icon.]")
         self.assertGreaterEqual(len(seen_vision_models), 2)
+
+    def test_part1_subconscious_affinity_memory_cadence_and_canonical_identity(self):
+        # 1. Continuous 2D OU Mood Decay
+        mu_v, mu_a = subconscious_engine.get_bot_mood_baseline("Peter Griffin")
+        self.assertGreater(mu_v, 0.0)
+        v_dec, a_dec = subconscious_engine.ou_decay_mood(
+            v_prev=-0.8, a_prev=0.9, dt_secs=3600.0, mu_v=mu_v, mu_a=mu_a
+        )
+        self.assertGreater(v_dec, -0.8)
+        self.assertLess(a_dec, 0.9)
+        self.assertTrue(subconscious_engine.describe_circumplex_mood(v_dec, a_dec))
+
+        # 2. Prospect Theory Affinity 2.0 (loss aversion lambda=1.6, inertia, friction, familiarity)
+        pos_res = subconscious_engine.apply_prospect_affinity_update(
+            old_w=80.0, raw_delta=10.0, channel_id=1, target_name="Alice", old_friction=0.0, old_familiarity=10.0, dt_secs=0.0
+        )
+        neg_res = subconscious_engine.apply_prospect_affinity_update(
+            old_w=20.0, raw_delta=-10.0, channel_id=1, target_name="Bob", old_friction=0.0, old_familiarity=10.0, dt_secs=0.0
+        )
+        self.assertLess(pos_res["affinity"] - 80, 10)
+        self.assertEqual(neg_res["affinity"], 4)
+        self.assertGreater(pos_res["familiarity"], 10.0)
+
+        # 3. SUPERSEDE + Mood-Congruent Recall + R:N Strengthening + _rel_meta safety
+        with tempfile.TemporaryDirectory() as tmpd:
+            prof_file = os.path.join(tmpd, "user_profiles.json")
+            facts = [
+                subconscious_engine.pack_salience_fact("Works at Initech as a junior dev", salience=75, category="CORE", recalls=0),
+                subconscious_engine.pack_salience_fact("Crashed the raid server by forgetting backups", salience=70, category="RECEIPT", recalls=0),
+            ]
+            new_job = subconscious_engine.pack_salience_fact("Works at Acme Corp as senior dev", salience=80, category="CORE", recalls=0)
+            memory_and_context.consolidate_and_append_fact(new_job, facts, action="SUPERSEDE")
+            self.assertFalse(any("Initech" in f for f in facts))
+            self.assertTrue(any("Acme Corp" in f for f in facts))
+
+            recalled_raw = []
+            hits = subconscious_engine.select_relevant_memories_bm25(
+                facts,
+                "server raid crash dev",
+                max_items=2,
+                effective_affinity=-35,
+                mood_valence=-0.5,
+                recalled_raw_out=recalled_raw,
+            )
+            self.assertTrue(hits)
+            self.assertIn("Crashed the raid server", hits[0])
+            core_system.save_json_file({"Carzen": facts, "_rel_meta": {"Carzen": {"affinity": -35}}}, prof_file)
+            self.assertEqual(memory_and_context.find_canonical_username("Carzen", {"Carzen": facts, "_rel_meta": {"Carzen": {}}}, set()), "Carzen")
+
+            bumped = subconscious_engine.increment_recalled_facts_on_disk(prof_file, recalled_raw, owner_key="Carzen", cooldown_secs=0.0)
+            self.assertGreaterEqual(bumped, 1)
+            reloaded = core_system.load_json_file(prof_file, {})
+            self.assertTrue(any("|R:1]" in f for f in reloaded["Carzen"]))
+
+        # 4. EMA Cadence Governor & Crutch Cooldowns (max_tokens >= 140 headroom)
+        subconscious_engine.update_channel_length_ema(999, "hey")
+        rule, cap = subconscious_engine.compute_cadence_budget(999, "hey", is_substantive_question=False)
+        self.assertIn("4-12 words", rule)
+        self.assertGreaterEqual(cap, 140)
+        bans = subconscious_engine.detect_crutch_overuse(
+            ["*sighs* well—this reminds me of that time", "*laughs* okay then", "*nods* sure"],
+            bot_name="Peter Griffin",
+        )
+        self.assertTrue(any("ACTION" in b for b in bans))
+        self.assertTrue(any("EM-DASHES" in b for b in bans))
+        self.assertTrue(any("CUTAWAY" in b for b in bans))
+
+        # 5. Canonical Bot Identity Merging & Stale Bot Pruning
+        class _DummyBot:
+            def __init__(self, script_path):
+                self.script_path = script_path
+        sup_bots = {
+            "peter_griffin_bot": _DummyBot("/tmp/peter_griffin_bot.py"),
+            "uwu_bot": _DummyBot("/tmp/uwu_bot.py"),
+        }
+        reg = {
+            "111": {"bot_id": 111, "display_name": "Peter Griffin", "aliases": ["peter", "peter griffin"]},
+            "222": {"bot_id": 222, "display_name": "uwu Bot 4.1", "aliases": ["uwu", "uwu bot"]},
+            "333": {"bot_id": 333, "display_name": "Furry Bot", "aliases": ["furry"]},
+        }
+        canon_bots, alias_map, stale = orchestrator.build_canonical_bot_roster(sup_bots, reg)
+        self.assertIn("peter_griffin", canon_bots)
+        self.assertEqual(canon_bots["peter_griffin"]["display_name"], "Peter Griffin")
+        self.assertEqual(orchestrator.resolve_canonical_bot_id("peter_griffin_bot", alias_map), "peter_griffin")
+        self.assertEqual(orchestrator.resolve_canonical_bot_id("Peter Griffin", alias_map), "peter_griffin")
+        self.assertNotIn("furry", canon_bots)
+        self.assertIn("furry", stale)
+
+    def test_webui_localhost_lock_and_magic_token_routing(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            env_p = os.path.join(tmpd, ".env")
+            tok = orchestrator.ensure_webui_admin_token(env_p)
+            self.assertGreaterEqual(len(tok), 8)
+            sup = orchestrator.MultiBotSupervisor([], data_dir=tmpd, enable_hot_reload=False)
+            scache_p = os.path.join(tmpd, "shared_image_cache.json")
+            core_system.save_json_file({}, scache_p)
+
+            async def _exercise():
+                srv = await orchestrator.start_webui_http_server(
+                    supervisor=sup,
+                    host="0.0.0.0",
+                    port=0,
+                    shared_cache_file=scache_p,
+                    user_profiles_file="",
+                    long_term_memory_file="",
+                    general_memory_file="",
+                    channel_config_file="",
+                    admin_token=tok,
+                )
+                try:
+                    sock_addr = srv.sockets[0].getsockname()
+                    self.assertEqual(sock_addr[0], "127.0.0.1")
+                    port = sock_addr[1]
+
+                    async def _raw_get(req_path):
+                        r, w = await asyncio.open_connection("127.0.0.1", port)
+                        w.write(f"GET {req_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
+                        await w.drain()
+                        raw = await r.read()
+                        w.close()
+                        await w.wait_closed()
+                        return raw.decode("utf-8", errors="ignore")
+
+                    root_resp = await _raw_get(f"/?token={tok}")
+                    self.assertTrue(root_resp.startswith("HTTP/1.1 200 OK"))
+
+                    api_resp = await _raw_get(f"/api/state?token={tok}")
+                    self.assertTrue(api_resp.startswith("HTTP/1.1 200 OK"))
+                finally:
+                    srv.close()
+                    await srv.wait_closed()
+
+            asyncio.run(_exercise())
 
 
 if __name__ == "__main__":

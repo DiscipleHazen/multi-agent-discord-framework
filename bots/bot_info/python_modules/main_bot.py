@@ -58,6 +58,9 @@ from subconscious_engine import (
     update_message_reaction_ledger,
     run_subconscious_cognitive_turn,
     get_and_tick_bot_internal_state,
+    update_channel_length_ema,
+    compute_cadence_budget,
+    increment_recalled_facts_on_disk,
 )
 from ai_services import (
     summarize_image_for_memory, auto_react, ensure_unique_image_prompt,
@@ -1390,6 +1393,41 @@ def run_bot(
                 max_history_length
             )
 
+        # Update 0ms Channel Message-Length EMA & check lightweight reaction-only shortcut for low-effort acks
+        if not is_author_bot and clean_content:
+            update_channel_length_ema(channel_id, clean_content)
+        _low_effort_ack_re = re.compile(
+            r"^(?:thanks|thank you|ty|tysm|lol|lmao|lmfao|haha|hehe|true|nice|word|facts|real|based|ok|okay|bet|cool|w|gg|same|fr|mood)[!.~\s]*$",
+            re.IGNORECASE,
+        )
+        if (
+            not is_author_bot
+            and not is_explicit_trigger
+            and "?" not in (clean_content or "")
+            and _low_effort_ack_re.match((clean_content or "").strip())
+            and will_respond
+        ):
+            if not react_task and current_emoji_chance > 0:
+                asyncio.create_task(
+                    auto_react(
+                        message,
+                        api_key=api_key,
+                        personality_prompt=system_prompt["content"],
+                        text_model=text_model,
+                        vision_model=vision_model,
+                        image_bytes=None,
+                        api_url=api_url,
+                        chat_history=chat_history_list,
+                        text=emoji_text_context,
+                        emoji_context_length=emoji_context_length,
+                        bot_name=client.user.display_name,
+                        other_bot_keywords=other_bot_kw_set,
+                        emoji_reaction_hint=emoji_reaction_hint,
+                        speaker_affinity=speaker_affinity,
+                    )
+                )
+            return
+
         # ======================================================================
         # AI GENERATION PIPELINE
         # ======================================================================
@@ -1528,24 +1566,42 @@ def run_bot(
                         if not isinstance(room_sem_tags, list):
                             room_sem_tags = []
                         active_topic_query = f"{combined_recent_prompt} {reply_context_str}".strip()
+                        b_internal = get_and_tick_bot_internal_state(
+                            shared_image_cache_file, channel_id, client.user.display_name, tick_ttl=False
+                        )
+                        cur_mood_val = b_internal.get("valence") if isinstance(b_internal, dict) else None
+                        recalled_ltm_raw: list[str] = []
                         relevant_ltm = select_relevant_memories(
                             load_json_file(long_term_memory_file, []),
                             active_topic_query,
                             max_items=5,
                             semantic_tags=room_sem_tags,
+                            mood_valence=cur_mood_val,
+                            recalled_raw_out=recalled_ltm_raw,
                         )
+                        if recalled_ltm_raw and long_term_memory_file:
+                            asyncio.create_task(
+                                asyncio.to_thread(increment_recalled_facts_on_disk, long_term_memory_file, recalled_ltm_raw)
+                            )
                         if relevant_ltm:
                             dynamic_system["content"] += (
                                 "\n\n### Topically Relevant Server Lore (PASSIVE ARCHIVE — only reference if directly relevant to the user's current message):\n"
                                 + "\n".join(f"- {f}" for f in relevant_ltm)
                             )
 
+                        recalled_gen_raw: list[str] = []
                         relevant_gen = select_relevant_memories(
                             load_json_file(general_memory_file, []),
                             active_topic_query,
                             max_items=5,
                             semantic_tags=room_sem_tags,
+                            mood_valence=cur_mood_val,
+                            recalled_raw_out=recalled_gen_raw,
                         )
+                        if recalled_gen_raw and general_memory_file:
+                            asyncio.create_task(
+                                asyncio.to_thread(increment_recalled_facts_on_disk, general_memory_file, recalled_gen_raw)
+                            )
                         if relevant_gen:
                             dynamic_system["content"] += (
                                 "\n\n### Topically Relevant General Knowledge (PASSIVE ARCHIVE — only reference if directly relevant to the user's current message):\n"
@@ -1736,6 +1792,19 @@ def run_bot(
                                     ]
                                     break
 
+                        # Communication Accommodation (EMA Cadence Governor) — keep >= 140 max_tokens headroom for [THOUGHT: ...]
+                        is_substantive_q = bool("?" in (clean_content or "") and len((clean_content or "").split()) >= 6)
+                        cadence_rule, cadence_cap = compute_cadence_budget(
+                            channel_id, clean_content, is_substantive_question=is_substantive_q
+                        )
+                        is_heavy_output_req = bool(
+                            is_explicit_image_req or is_explicit_meme_req or is_explicit_voice_req
+                            or re.search(r"\b(?:explain|detail|code|script|step[\s-]by[\s-]step|essay|list)\b", clean_content or "", re.IGNORECASE)
+                        )
+                        effective_max_tokens = output_length if is_heavy_output_req else max(140, min(output_length, cadence_cap))
+                        if not is_heavy_output_req and cadence_rule:
+                            api_messages[0]["content"] += f"\n- **{cadence_rule}**"
+
                         # Upgrade #12 — Situational Sampling Modulation (Tech=0.45/0.85, Banter=0.85/0.92, Standard=base)
                         turn_temp, turn_top_p = compute_situational_sampling_params(
                             combined_recent_prompt,
@@ -1751,7 +1820,7 @@ def run_bot(
                             "top_p": turn_top_p,
                             "frequency_penalty": 0.42,
                             "presence_penalty": 0.30,
-                            "max_tokens": output_length
+                            "max_tokens": effective_max_tokens
                         }
 
                         endpoint_label = api_url.rsplit("/", 1)[-1] if api_url else "completions"

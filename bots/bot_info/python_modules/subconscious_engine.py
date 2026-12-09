@@ -1,3 +1,4 @@
+import os
 import re
 import math
 import zlib
@@ -500,6 +501,70 @@ def _tokenize_bm25(text: str) -> list[str]:
     return tokens
 
 
+_NEGATIVE_MEMORY_HINT_REGEX = re.compile(
+    r"\b(?:annoy|rude|hostile|insult|attack|trash|dumb|stupid|wrong|mistake|fail|failed|broke|broken|crashed|embarrass|awkward|lied|ghosted|ignored|salty|petty|argument|fight)\b",
+    re.IGNORECASE,
+)
+_RECALL_STRENGTHEN_COOLDOWN: dict[str, float] = {}
+
+
+def increment_recalled_facts_on_disk(
+    json_file: str,
+    recalled_raw_facts: list[str],
+    owner_key: str | None = None,
+    cooldown_secs: float = 300.0,
+) -> int:
+    """
+    Strengthens Ebbinghaus `R:N` recall counters on disk for retrieved `[S:XX|CAT|DATE|R:N]` facts,
+    throttled by `cooldown_secs` per fact to keep disk writes minimal.
+    """
+    if not json_file or not recalled_raw_facts or not os.path.exists(json_file):
+        return 0
+    now_val = time.time()
+    eligible_raws: set[str] = set()
+    for rf in recalled_raw_facts:
+        s_rf = str(rf or "").strip()
+        if not s_rf:
+            continue
+        ck = f"{json_file}|{owner_key or ''}|{s_rf}"
+        if (now_val - _RECALL_STRENGTHEN_COOLDOWN.get(ck, 0.0)) >= cooldown_secs:
+            _RECALL_STRENGTHEN_COOLDOWN[ck] = now_val
+            eligible_raws.add(s_rf)
+    if len(_RECALL_STRENGTHEN_COOLDOWN) > 1500:
+        cutoff = now_val - cooldown_secs * 2.0
+        for k in [k for k, ts in _RECALL_STRENGTHEN_COOLDOWN.items() if ts < cutoff]:
+            _RECALL_STRENGTHEN_COOLDOWN.pop(k, None)
+    if not eligible_raws:
+        return 0
+
+    updated_count = {"n": 0}
+
+    def _bump_list(flist: list) -> list:
+        for i, item in enumerate(flist):
+            s_it = str(item or "").strip()
+            if s_it in eligible_raws:
+                info = unpack_salience_fact(s_it)
+                flist[i] = pack_salience_fact(
+                    info["text"],
+                    salience=info["salience"],
+                    category=info["category"],
+                    date_str=info["date"],
+                    recalls=int(info["recalls"]) + 1,
+                )
+                updated_count["n"] += 1
+        return flist
+
+    def _mutate(data):
+        if isinstance(data, list):
+            return _bump_list(data)
+        if isinstance(data, dict) and owner_key and isinstance(data.get(owner_key), list):
+            _bump_list(data[owner_key])
+        return data
+
+    update_json_file(json_file, [] if owner_key is None else {}, _mutate)
+    return updated_count["n"]
+
+
 def select_relevant_memories_bm25(
     facts_list: list[str],
     active_context_text: str,
@@ -507,11 +572,15 @@ def select_relevant_memories_bm25(
     max_items: int = 5,
     min_score: float = 1.65,
     is_recall_query: bool = False,
+    effective_affinity: int | None = None,
+    mood_valence: float | None = None,
+    recalled_raw_out: list[str] | None = None,
 ) -> list[str]:
     """
-    Okapi BM25 (k1=1.5, b=0.75) + Ebbinghaus Retention + Semantic Tag Hybrid RAG:
+    Okapi BM25 (k1=1.5, b=0.75) + Ebbinghaus Retention + Semantic Tag + Mood-Congruent Hybrid RAG:
     Scores candidate memories in <0.5ms using corpus-level IDF rarity, document length
-    normalization, `_room_state['semantic_tags']` expansion, and Ebbinghaus retention R(t).
+    normalization, `_room_state['semantic_tags']` expansion, Ebbinghaus retention R(t),
+    and Bower's Mood-Congruent Recall boost for negative/receipt memories when annoyed.
     Returns clean (unprefixed) fact strings ready for prompt injection.
     """
     if not facts_list or not isinstance(facts_list, list):
@@ -595,12 +664,23 @@ def select_relevant_memories_bm25(
         ret = compute_ebbinghaus_retention(info["raw"], now_ts=now_val)
         ret_multiplier = 0.75 + 0.60 * (min(100.0, ret) / 100.0)
 
-        total_score = (bm25_sum + sem_bonus) * ret_multiplier
+        # Mood-Congruent Memory Recall (Bower): boost RECEIPT / negative memories when annoyed
+        mood_congruent_mult = 1.0
+        is_annoyed = (effective_affinity is not None and effective_affinity < -20) or (
+            mood_valence is not None and mood_valence < -0.3
+        )
+        if is_annoyed and (info["category"] == "RECEIPT" or _NEGATIVE_MEMORY_HINT_REGEX.search(info["text"])):
+            mood_congruent_mult = 1.45
+
+        total_score = (bm25_sum + sem_bonus) * ret_multiplier * mood_congruent_mult
         if total_score >= min_score:
-            scored_results.append((total_score, idx, info["text"]))
+            scored_results.append((total_score, idx, info["text"], info["raw"]))
 
     scored_results.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return [txt for _, _, txt in scored_results[:max_items]]
+    top_hits = scored_results[:max_items]
+    if recalled_raw_out is not None:
+        recalled_raw_out.extend(raw_s for _, _, _, raw_s in top_hits)
+    return [txt for _, _, txt, _ in top_hits]
 
 
 # ==============================================================================
@@ -660,40 +740,107 @@ def apply_session_diminishing_returns(
     return max(1, damped)
 
 
+def apply_prospect_affinity_update(
+    old_w: float,
+    raw_delta: float,
+    channel_id: int = 0,
+    target_name: str = "",
+    old_friction: float = 0.0,
+    old_familiarity: float = 0.0,
+    dt_secs: float = 0.0,
+    now_ts: float | None = None,
+) -> dict:
+    """
+    Nuanced Affinity 2.0 (Prospect Theory + Boundary Inertia + Fast Friction + Familiarity):
+    - Positive deltas use 1/sqrt(k) session diminishing returns; boundary inertia `(1 - (w/100)^2)`
+      applies ONLY when pushing further into an extreme (`delta * w > 0`).
+    - Negative deltas apply asymmetric loss aversion (`lambda = 1.6`).
+    - `friction` decays exponentially (`tau = 7200s`) and combines with `w` into `effective_affinity`.
+    - `familiarity` follows a saturating curve `F + 0.08 * (100 - F)`.
+    """
+    w = max(-100.0, min(100.0, float(old_w)))
+    delta = float(raw_delta)
+
+    # Decay short-term friction
+    dt = max(0.0, float(dt_secs))
+    f_decayed = max(-20.0, min(20.0, float(old_friction) * math.exp(-dt / 7200.0)))
+
+    # Session 1/sqrt(k) factor for positive deltas
+    k_factor = 1.0
+    if delta > 0 and target_name:
+        now_val = now_ts if now_ts is not None else time.time()
+        key = (int(channel_id or 0), target_name.strip().lower())
+        history = _SESSION_POSITIVE_RAPPORT_LOG.get(key, [])
+        history = [ts for ts in history if (now_val - ts) <= SESSION_DAMPING_WINDOW_SECONDS]
+        history.append(now_val)
+        _SESSION_POSITIVE_RAPPORT_LOG[key] = history[-25:]
+        k = len(history)
+        if k > 1:
+            k_factor = 1.0 / math.sqrt(float(k))
+
+    inertia = max(0.05, 1.0 - (w / 100.0) ** 2)
+    if delta > 0:
+        delta_eff = delta * k_factor * (inertia if w > 0 else 1.0)
+    elif delta < 0:
+        delta_eff = delta * 1.6 * (inertia if w < 0 else 1.0)
+    else:
+        delta_eff = 0.0
+
+    w_new = max(-100.0, min(100.0, w + delta_eff))
+    f_new = max(-20.0, min(20.0, f_decayed + delta * 0.65))
+    fam_new = max(0.0, min(100.0, float(old_familiarity) + 0.08 * (100.0 - float(old_familiarity))))
+    eff = max(-100, min(100, int(round(w_new + f_new))))
+
+    return {
+        "affinity": int(round(w_new)),
+        "friction": round(f_new, 2),
+        "familiarity": round(fam_new, 2),
+        "effective_affinity": eff,
+    }
+
+
+_LEGACY_TO_NEW_TIER = {
+    "Cold & Cutting": "Hostile & Petty",
+    "Prickly & Skeptical": "Salty & Snippy",
+    "Aloof & Guarded": "Neutral & Casual",
+    "Thawing & Reluctantly Amused": "Warm & Comfortable",
+    "Trusted Inner Circle": "Inner Circle",
+}
+
+
 def get_disposition_tier_with_hysteresis(score: int, previous_tier: str = "") -> str:
     """
-    Upgrade #7 — Schmitt-Trigger Hysteresis (+-3 points) around Disposition Tier
-    boundaries (-35, -10, +15, +50) so a speaker hovering near a threshold never
-    flip-flops between tiers on consecutive turns.
+    Schmitt-Trigger Hysteresis (+-3 points) around the 5 persona-neutral behavioral stances
+    (-60, -20, +20, +60) so a speaker hovering near a threshold never flip-flops.
     """
     h = 3
-    prev = (previous_tier or "").strip()
+    prev = _LEGACY_TO_NEW_TIER.get((previous_tier or "").strip(), (previous_tier or "").strip())
 
-    if prev == "Cold & Cutting":
-        if score <= -35 + h:
-            return "Cold & Cutting"
-    elif prev == "Prickly & Skeptical":
-        if (-35 - h) < score <= (-10 + h):
-            return "Prickly & Skeptical"
-    elif prev == "Aloof & Guarded":
-        if (-10 - h) < score < (15 + h):
-            return "Aloof & Guarded"
-    elif prev == "Thawing & Reluctantly Amused":
-        if (15 - h) <= score < (50 + h):
-            return "Thawing & Reluctantly Amused"
-    elif prev == "Trusted Inner Circle":
-        if score >= (50 - h):
-            return "Trusted Inner Circle"
+    if prev == "Hostile & Petty":
+        if score <= -60 + h:
+            return "Hostile & Petty"
+    elif prev == "Salty & Snippy":
+        if (-60 - h) < score <= (-20 + h):
+            return "Salty & Snippy"
+    elif prev == "Neutral & Casual":
+        if (-20 - h) < score < (20 + h):
+            return "Neutral & Casual"
+    elif prev == "Warm & Comfortable":
+        if (20 - h) <= score < (60 + h):
+            return "Warm & Comfortable"
+    elif prev == "Inner Circle":
+        if score >= (60 - h):
+            return "Inner Circle"
 
-    if score <= -35:
-        return "Cold & Cutting"
-    if score <= -10:
-        return "Prickly & Skeptical"
-    if score < 15:
-        return "Aloof & Guarded"
-    if score < 50:
-        return "Thawing & Reluctantly Amused"
-    return "Trusted Inner Circle"
+    if score <= -60:
+        return "Hostile & Petty"
+    if score <= -20:
+        return "Salty & Snippy"
+    if score < 20:
+        return "Neutral & Casual"
+    if score < 60:
+        return "Warm & Comfortable"
+    return "Inner Circle"
 
 
 # ==============================================================================
@@ -738,6 +885,105 @@ def detect_ncd_structural_loop(
             if d < min_ncd:
                 min_ncd = d
     return (min_ncd < threshold), min_ncd
+
+
+_ASTERISK_ACTION_RE = re.compile(r"\*[^*\n]{2,60}\*")
+_PETER_CUTAWAY_RE = re.compile(
+    r"\b(?:reminds me of|worse than that time|like that time|last time i)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_crutch_overuse(own_recent_texts: list[str], bot_name: str = "") -> list[str]:
+    """
+    0ms rolling crutch detector over the bot's last ~8 replies.
+    Returns strict temporary ban reminders whenever a crutch crosses threshold.
+    """
+    recent = [str(t).strip() for t in (own_recent_texts or [])[-8:] if t and str(t).strip()]
+    if not recent:
+        return []
+    bans: list[str] = []
+
+    last4 = recent[-4:]
+    asterisk_count = sum(1 for t in last4 if _ASTERISK_ACTION_RE.search(t))
+    if asterisk_count > 1:
+        bans.append(
+            "**CRUTCH COOLDOWN (NO `*ACTION*` STAGE DIRECTIONS)**: You used `*asterisk actions*` multiple times recently. "
+            "Do NOT use ANY `*action*` text on this turn—pure dialogue only."
+        )
+
+    em_dash_count = sum(1 for t in recent[-5:] if "—" in t or "--" in t)
+    if em_dash_count >= 1:
+        bans.append(
+            "**NO EM-DASHES (`—`)**: Avoid `—` completely; use commas, periods, or normal short sentences."
+        )
+
+    openers = [re.sub(r"[^a-z0-9\s]", "", t.lower()).split()[:2] for t in recent[-5:]]
+    opener_strs = [" ".join(o) for o in openers if o]
+    if len(opener_strs) >= 3 and len(set(opener_strs)) <= len(opener_strs) - 2:
+        dup_op = max(set(opener_strs), key=opener_strs.count)
+        bans.append(
+            f"**REPEATED OPENER COOLDOWN**: Stop starting replies with \"{dup_op}\"—use a completely different opening."
+        )
+
+    if "peter" in (bot_name or "").lower():
+        cutaway_hits = sum(1 for t in recent[-5:] if _PETER_CUTAWAY_RE.search(t))
+        if cutaway_hits > 0:
+            bans.append(
+                "**CUTAWAY COOLDOWN (STRICT)**: You already used a cutaway/comparison gag recently. "
+                "Do NOT say \"reminds me of\", \"like that time\", or \"last time I\" on this turn."
+            )
+
+    return bans
+
+
+_CHANNEL_LENGTH_EMA: dict[int, float] = {}
+
+
+def update_channel_length_ema(channel_id: int, message_text: str) -> float:
+    """0ms Channel Message-Length EMA: L_ema = 0.35 * L_msg + 0.65 * L_ema."""
+    ch_id = int(channel_id or 0)
+    words = len(re.findall(r"\S+", (message_text or "").strip()))
+    prev = _CHANNEL_LENGTH_EMA.get(ch_id)
+    ema = float(words) if prev is None else (0.35 * float(words) + 0.65 * prev)
+    _CHANNEL_LENGTH_EMA[ch_id] = round(ema, 2)
+    return _CHANNEL_LENGTH_EMA[ch_id]
+
+
+def compute_cadence_budget(
+    channel_id: int,
+    trigger_text: str,
+    is_substantive_question: bool = False,
+) -> tuple[str, int]:
+    """
+    Communication Accommodation (EMA Cadence Governor):
+    Returns `(prompt_budget_instruction, max_tokens_cap)`.
+    Keeps `max_tokens_cap >= 140` so `[THOUGHT: ...]` headroom never truncates replies.
+    """
+    ch_id = int(channel_id or 0)
+    msg_words = len(re.findall(r"\S+", (trigger_text or "").strip()))
+    ema = _CHANNEL_LENGTH_EMA.get(ch_id, float(msg_words or 10))
+    blended = 0.5 * float(msg_words) + 0.5 * ema
+
+    if not is_substantive_question and msg_words <= 5 and blended <= 8:
+        return (
+            "CADENCE BUDGET (BRIEF GREETING/PING): Reply in 4-12 words max (1 quick casual line).",
+            150,
+        )
+    if not is_substantive_question and blended <= 18:
+        return (
+            "CADENCE BUDGET (CASUAL BANTER): Reply in 1 short sentence (~10-22 words max).",
+            180,
+        )
+    if is_substantive_question:
+        return (
+            "CADENCE BUDGET (SUBSTANTIVE QUESTION): Give a clear, accurate answer in 2-3 concise sentences max.",
+            280,
+        )
+    return (
+        "CADENCE BUDGET (CONVERSATIONAL): Keep it natural and tight (1-2 short sentences, ~12-30 words).",
+        210,
+    )
 
 
 def enforce_dynamic_token_budget(
@@ -970,6 +1216,61 @@ def record_and_check_user_reunion(
     return result_holder["is_reunion"], result_holder["gap"]
 
 
+BOT_MOOD_BASELINES: dict[str, tuple[float, float]] = {
+    "peter": (0.20, 0.25),
+    "uwu": (0.35, 0.30),
+    "guild": (0.05, -0.10),
+    "cat": (0.15, -0.15),
+}
+
+
+def get_bot_mood_baseline(bot_name: str) -> tuple[float, float]:
+    """Returns `(mu_valence, mu_arousal)` in [-1.0, 1.0] for the given bot persona."""
+    low = (bot_name or "").strip().lower()
+    for key, base in BOT_MOOD_BASELINES.items():
+        if key in low:
+            return base
+    return (0.0, 0.0)
+
+
+def ou_decay_mood(
+    v_prev: float,
+    a_prev: float,
+    dt_secs: float,
+    mu_v: float = 0.0,
+    mu_a: float = 0.0,
+    delta_v: float = 0.0,
+    delta_a: float = 0.0,
+    tau_v: float = 3600.0,
+    tau_a: float = 3600.0,
+) -> tuple[float, float]:
+    """
+    Discrete Ornstein-Uhlenbeck mean reversion over wall-clock `dt_secs`:
+      v_new = clip(mu_v + (v_prev - mu_v) * exp(-dt / tau_v) + delta_v, -1.0, 1.0)
+    """
+    dt = max(0.0, float(dt_secs))
+    decay_v = math.exp(-dt / max(1.0, float(tau_v)))
+    decay_a = math.exp(-dt / max(1.0, float(tau_a)))
+    v_new = max(-1.0, min(1.0, float(mu_v) + (float(v_prev) - float(mu_v)) * decay_v + float(delta_v)))
+    a_new = max(-1.0, min(1.0, float(mu_a) + (float(a_prev) - float(mu_a)) * decay_a + float(delta_a)))
+    return round(v_new, 4), round(a_new, 4)
+
+
+def describe_circumplex_mood(valence: float, arousal: float) -> str:
+    """Translates continuous 2D `(valence, arousal)` into a brief natural mood cue."""
+    v = float(valence)
+    a = float(arousal)
+    if v >= 0.35:
+        return "upbeat and energized" if a >= 0.25 else ("relaxed and warm" if a <= -0.20 else "in a good, easygoing mood")
+    if v <= -0.35:
+        return "irritated and keyed up" if a >= 0.25 else ("drained and grumpy" if a <= -0.20 else "mildly annoyed")
+    if a >= 0.40:
+        return "alert and restless"
+    if a <= -0.40:
+        return "chill and low-energy"
+    return "steady and neutral"
+
+
 def get_and_tick_bot_internal_state(
     shared_cache_file: str,
     channel_id: int,
@@ -977,15 +1278,16 @@ def get_and_tick_bot_internal_state(
     tick_ttl: bool = False,
 ) -> dict:
     """
-    Reads (and optionally decrements TTL counters for) the bot's internal carryover state:
-    - `mood`: str (`ttl` default 3 turns)
-    - `inner_thought`: str (`ttl` default 2 turns)
-    - `arc_notes`: list of `{"text": str, "ttl": int}` (default `ttl=8`, max 2 notes)
+    Reads (and optionally decays/ticks) the bot's internal carryover state:
+    - Continuous 2D Russell Circumplex mood: `valence`, `arousal` in [-1.0, 1.0], `mood_ts`
+    - Legacy TTL fields: `mood` (ttl=3), `inner_thought` (ttl=2), `arc_notes` (ttl=8)
     """
     if not shared_cache_file or not bot_name:
         return {}
     ch_id = int(channel_id or 0)
     bot_key = bot_name.strip()
+    mu_v, mu_a = get_bot_mood_baseline(bot_key)
+    now_val = time.time()
 
     if not tick_ttl:
         data = load_json_file(shared_cache_file, {})
@@ -993,7 +1295,15 @@ def get_and_tick_bot_internal_state(
         if not isinstance(all_st, dict):
             return {}
         ch_st = all_st.get(ch_id) or all_st.get(str(ch_id)) or {}
-        return copy.deepcopy(ch_st.get(bot_key, {}) if isinstance(ch_st, dict) else {})
+        st = copy.deepcopy(ch_st.get(bot_key, {}) if isinstance(ch_st, dict) else {})
+        if st:
+            v_prev = float(st.get("valence", mu_v))
+            a_prev = float(st.get("arousal", mu_a))
+            m_ts = float(st.get("mood_ts", now_val) or now_val)
+            v_dec, a_dec = ou_decay_mood(v_prev, a_prev, max(0.0, now_val - m_ts), mu_v=mu_v, mu_a=mu_a)
+            st["valence"] = v_dec
+            st["arousal"] = a_dec
+        return st
 
     state_holder = {"state": {}}
 
@@ -1004,25 +1314,35 @@ def get_and_tick_bot_internal_state(
             legacy_ch = all_states.pop(str(ch_id), None)
             ch_states = legacy_ch if isinstance(legacy_ch, dict) else {}
             all_states[ch_id] = ch_states
-        b_state = ch_states.get(bot_key, {})
-        if not isinstance(b_state, dict) or not b_state:
-            return cache
+        b_state = ch_states.get(bot_key)
+        if not isinstance(b_state, dict):
+            b_state = {}
+
+        v_prev = float(b_state.get("valence", mu_v))
+        a_prev = float(b_state.get("arousal", mu_a))
+        m_ts = float(b_state.get("mood_ts", now_val) or now_val)
+        v_dec, a_dec = ou_decay_mood(v_prev, a_prev, max(0.0, now_val - m_ts), mu_v=mu_v, mu_a=mu_a)
+        b_state["valence"] = v_dec
+        b_state["arousal"] = a_dec
+        b_state["mood_ts"] = now_val
 
         # Tick mood TTL
-        mood_ttl = int(b_state.get("mood_ttl", 0)) - 1
-        if mood_ttl <= 0:
-            b_state.pop("mood", None)
-            b_state.pop("mood_ttl", None)
-        else:
-            b_state["mood_ttl"] = mood_ttl
+        if "mood_ttl" in b_state:
+            mood_ttl = int(b_state.get("mood_ttl", 0)) - 1
+            if mood_ttl <= 0:
+                b_state.pop("mood", None)
+                b_state.pop("mood_ttl", None)
+            else:
+                b_state["mood_ttl"] = mood_ttl
 
         # Tick inner_thought TTL
-        thought_ttl = int(b_state.get("thought_ttl", 0)) - 1
-        if thought_ttl <= 0:
-            b_state.pop("inner_thought", None)
-            b_state.pop("thought_ttl", None)
-        else:
-            b_state["thought_ttl"] = thought_ttl
+        if "thought_ttl" in b_state:
+            thought_ttl = int(b_state.get("thought_ttl", 0)) - 1
+            if thought_ttl <= 0:
+                b_state.pop("inner_thought", None)
+                b_state.pop("thought_ttl", None)
+            else:
+                b_state["thought_ttl"] = thought_ttl
 
         # Tick rotating character arc_notes TTL (prevents Flanderization!)
         raw_arcs = b_state.get("arc_notes", [])
@@ -1202,11 +1522,20 @@ def build_subconscious_context_injection(
             f"- **Exhausted Bits (DO NOT REPEAT)**: {', '.join(exhausted[:4])} — these jokes are retired for this session."
         )
 
-    # 3. Bot Carryover Mood, Subtext & TTL Character Arc (Strictly 5% Flavor Only)
+    # 3. Bot Carryover Mood (2D OU Circumplex), Subtext & TTL Character Arc (Strictly 5% Flavor Only)
     if bot_name:
         all_b_states = cache_data.get("_bot_internal_state", {})
         ch_b_states = (all_b_states.get(ch_id) or all_b_states.get(ch_key) or {}) if isinstance(all_b_states, dict) else {}
         bot_state = ch_b_states.get(bot_name.strip(), {}) if isinstance(ch_b_states, dict) else {}
+        mu_v, mu_a = get_bot_mood_baseline(bot_name)
+        now_val = time.time()
+        v_prev = float(bot_state.get("valence", mu_v)) if isinstance(bot_state, dict) else mu_v
+        a_prev = float(bot_state.get("arousal", mu_a)) if isinstance(bot_state, dict) else mu_a
+        m_ts = float(bot_state.get("mood_ts", now_val) or now_val) if isinstance(bot_state, dict) else now_val
+        v_now, a_now = ou_decay_mood(v_prev, a_prev, max(0.0, now_val - m_ts), mu_v=mu_v, mu_a=mu_a)
+        mood_cue = describe_circumplex_mood(v_now, a_now)
+
+        sub_parts = [f"2D Mood State: *{mood_cue}* (v={v_now:+.2f}, a={a_now:+.2f})"]
         if isinstance(bot_state, dict) and bot_state:
             mood_str = str(bot_state.get("mood", "") or "").strip()
             thought_str = str(bot_state.get("inner_thought", "") or "").strip()
@@ -1215,18 +1544,16 @@ def build_subconscious_context_injection(
                 for a in (bot_state.get("arc_notes") or [])
                 if isinstance(a, dict) and a.get("text")
             ]
-            sub_parts = []
             if mood_str:
                 sub_parts.append(f"Carryover Mood: *{mood_str}*")
             if thought_str:
                 sub_parts.append(f"Previous Subtext: *\"{thought_str}\"*")
             if arc_list:
                 sub_parts.append(f"Recent Mini-Arc: {'; '.join(arc_list[:2])}")
-            if sub_parts:
-                bullets.append(
-                    "- **Your Internal Carryover State (5% Subtle Flavor Only — NEVER let this override your core persona bio!)**: "
-                    + " | ".join(sub_parts)
-                )
+        bullets.append(
+            "- **Your Internal Carryover State (5% Subtle Flavor Only — NEVER let this override your core persona bio!)**: "
+            + " | ".join(sub_parts)
+        )
 
     # 4. Rolling Episodic Storyline Chapters
     chapters = cache_data.get("_episodic_chapters", {}).get(ch_key, [])
@@ -1421,7 +1748,13 @@ async def run_subconscious_cognitive_turn(
         '  "server_lore": [{"fact": "Enduring server event/running lore", "salience": 65}],\n'
         '  "general_facts": [{"fact": "Universal trivia/technical fact", "salience": 60}],\n'
         '  "rapport_updates": [\n'
-        '    {"target": "SpeakerOrBotName", "delta": 4, "trend": "Warming Up", "catalyst": "Brief reason (<60 chars)"}\n'
+        '    {"target": "SpeakerOrBotName", "delta": 4, "trend": "Warming Up", "catalyst": "Brief reason (<60 chars)", "vibe_note": "Optional 1-sentence dynamic summary"}\n'
+        "  ],\n"
+        '  "triadic_events": [\n'
+        '    {"actor": "SpeakerName", "target": "ThirdPartyOrBotName", "valence": 1.0}\n'
+        "  ],\n"
+        '  "receipts": [\n'
+        '    {"user": "ExactSpeakerName", "text": "Brief factual mistake/awkward slip-up/annoying moment grounded in user message (<90 chars)", "severity": 1}\n'
         "  ],\n"
         '  "room_state": {\n'
         '    "active_topic": "3-6 word current topic",\n'
@@ -1435,9 +1768,13 @@ async def run_subconscious_cognitive_turn(
         "  },\n"
         '  "bot_state": {\n'
         f'    "mood": "2-4 word carryover mood for {my_bot_name}",\n'
+        '    "mood_delta": {"valence": 0.0, "arousal": 0.0},\n'
         f'    "inner_thought": "1 concise in-character inner monologue sentence (<130 chars) from {my_bot_name}s perspective reacting to {speaker_name}",\n'
         f'    "arc_note": "Optional temporary character callback (<70 chars) or empty string"\n'
-        "  }"
+        "  },\n"
+        '  "other_bot_mood_nudges": [\n'
+        '    {"bot": "OtherBotName", "valence": 0.0, "arousal": 0.0}\n'
+        '  ]'
         + (
             ',\n  "episodic_chapter": {"title": "Short Chapter Title (3-6 words)", "summary": "1-2 sentence summary of this session storyline"}\n'
             if needs_chapter
@@ -1556,12 +1893,15 @@ async def run_subconscious_cognitive_turn(
         is_misattributed_hearsay,
         route_server_vs_general_facts,
         is_duplicate_fact,
+        get_user_affinity_score,
     )
 
-    # 3. Apply User Facts & Rapport Updates to `user_profiles.json`
+    # 3. Apply User Facts, Supersedes, Receipts, Triadic Events & Rapport Updates to `user_profiles.json`
     raw_u_facts = parsed.get("user_facts") or []
     raw_rapport = parsed.get("rapport_updates") or []
-    if (raw_u_facts or raw_rapport) and user_profiles_file:
+    raw_triadic = parsed.get("triadic_events") or []
+    raw_receipts = parsed.get("receipts") or []
+    if (raw_u_facts or raw_rapport or raw_triadic or raw_receipts) and user_profiles_file:
         def _mutate_profiles(profiles: dict) -> dict:
             for item in raw_u_facts:
                 if not isinstance(item, dict):
@@ -1575,7 +1915,6 @@ async def run_subconscious_cognitive_turn(
                     continue
                 if is_misattributed_hearsay(f_raw, canon_u, speaker_name, user_message):
                     continue
-                # Verify human-authored grounding: never learn a fact about a human solely from a bot's reply!
                 u_authored_blobs = human_authored_text_by_user.get(canon_u.lower()) or human_authored_text_by_user.get(u_raw.lower()) or []
                 if not is_speaker_bot and canon_u.lower() == speaker_name.lower() and user_message:
                     u_authored_blobs = list(u_authored_blobs) + [user_message]
@@ -1592,9 +1931,76 @@ async def run_subconscious_cognitive_turn(
                 except (ValueError, TypeError):
                     sal = 68
                 cat = str(item.get("category", "GEN") or "GEN").strip().upper()
+                fact_action = str(item.get("action", "ADD") or "ADD").strip().upper()
                 packed_f = pack_salience_fact(safe_f, salience=sal, category=cat)
                 u_list = profiles.setdefault(canon_u, [])
-                consolidate_and_append_fact(packed_f, u_list)
+                consolidate_and_append_fact(packed_f, u_list, action=fact_action)
+
+            rel_meta_root = profiles.setdefault("_rel_meta", {})
+            if not isinstance(rel_meta_root, dict):
+                rel_meta_root = {}
+                profiles["_rel_meta"] = rel_meta_root
+
+            for rec in raw_receipts:
+                if not isinstance(rec, dict):
+                    continue
+                r_user = str(rec.get("user", "") or "").strip()
+                r_txt = str(rec.get("text", "") or "").strip().rstrip(".")
+                if not r_user or not r_txt or len(r_txt) < 6:
+                    continue
+                canon_r = find_canonical_username(r_user, profiles, recent_users_set)
+                if not canon_r or canon_r.lower() == my_bot_name.lower():
+                    continue
+                u_blobs = human_authored_text_by_user.get(canon_r.lower()) or human_authored_text_by_user.get(r_user.lower()) or []
+                if not is_speaker_bot and canon_r.lower() == speaker_name.lower() and user_message:
+                    u_blobs = list(u_blobs) + [user_message]
+                if not (set(_tokenize_bm25(r_txt)) & set(_tokenize_bm25(" ".join(u_blobs)))):
+                    continue
+                safe_r = sanitize_or_reject_sensitive_pii(r_txt)
+                if not safe_r:
+                    continue
+                try:
+                    sev = max(1, min(3, int(rec.get("severity", 1) or 1)))
+                except (ValueError, TypeError):
+                    sev = 1
+                u_meta = rel_meta_root.setdefault(canon_r, {})
+                if not isinstance(u_meta, dict):
+                    u_meta = {}
+                    rel_meta_root[canon_r] = u_meta
+                rec_list = u_meta.setdefault("receipts", [])
+                if not isinstance(rec_list, list):
+                    rec_list = []
+                if not any(safe_r.lower() == str(x.get("text", "")).lower() for x in rec_list if isinstance(x, dict)):
+                    rec_list.append({"text": safe_r[:95], "ts": now_val, "severity": sev, "used_count": 0})
+                u_meta["receipts"] = rec_list[-5:]
+
+            for t_ev in raw_triadic:
+                if not isinstance(t_ev, dict):
+                    continue
+                actor = str(t_ev.get("actor", "") or "").strip()
+                target = str(t_ev.get("target", "") or "").strip()
+                try:
+                    t_val = max(-1.5, min(1.5, float(t_ev.get("valence", 0.0) or 0.0)))
+                except (ValueError, TypeError):
+                    t_val = 0.0
+                if not actor or not target or abs(t_val) < 0.05:
+                    continue
+                canon_actor = find_canonical_username(actor, profiles, recent_users_set | set(other_bot_names or []))
+                canon_target = find_canonical_username(target, profiles, recent_users_set | set(other_bot_names or []))
+                if not canon_actor or not canon_target or canon_actor.lower() == my_bot_name.lower():
+                    continue
+                w_bot_to_b = get_user_affinity_score(profiles, canon_target)
+                h_delta = compute_heider_triadic_balance_delta(w_bot_to_b, t_val)
+                if h_delta != 0:
+                    u_list = profiles.setdefault(canon_actor, [])
+                    h_trend = "Warming — Shared Bond" if h_delta > 0 else "Cooling — Triadic Friction"
+                    consolidate_and_append_fact(
+                        f"__RAPPORT_SHIFT__:{h_delta}|{h_trend}|Heider balance via {canon_target}",
+                        u_list,
+                        rel_meta_dict=rel_meta_root.setdefault(canon_actor, {}),
+                        channel_id=channel_id,
+                        target_name=canon_actor,
+                    )
 
             for r_item in raw_rapport:
                 if not isinstance(r_item, dict):
@@ -1609,15 +2015,21 @@ async def run_subconscious_cognitive_turn(
                     r_delta = max(-15, min(15, int(r_item.get("delta", 0))))
                 except (ValueError, TypeError):
                     r_delta = 0
+                vibe_note = sanitize_or_reject_sensitive_pii(str(r_item.get("vibe_note", "") or "").strip()[:110]) or ""
+                u_meta = rel_meta_root.setdefault(canon_t, {})
+                if vibe_note:
+                    u_meta["vibe_note"] = vibe_note
                 if r_delta == 0:
                     continue
-                r_delta = apply_session_diminishing_returns(channel_id, canon_t, r_delta)
                 r_trend = str(r_item.get("trend", "Steady") or "Steady").strip()[:40]
                 r_cat = sanitize_or_reject_sensitive_pii(str(r_item.get("catalyst", "") or "").strip()[:75]) or ""
                 u_list = profiles.setdefault(canon_t, [])
                 consolidate_and_append_fact(
                     f"__RAPPORT_SHIFT__:{r_delta}|{r_trend}|{r_cat}",
                     u_list,
+                    rel_meta_dict=u_meta,
+                    channel_id=channel_id,
+                    target_name=canon_t,
                 )
             return profiles
 
@@ -1730,6 +2142,27 @@ async def run_subconscious_cognitive_turn(
                     ch_b = legacy_b if isinstance(legacy_b, dict) else {}
                     all_b[ch_id] = ch_b
                 b_st = ch_b.setdefault(my_bot_name.strip(), {})
+                mu_v, mu_a = get_bot_mood_baseline(my_bot_name)
+                md = b_in.get("mood_delta") if isinstance(b_in.get("mood_delta"), dict) else {}
+                try:
+                    dv = max(-0.4, min(0.4, float(md.get("valence", 0.0) or 0.0)))
+                except (ValueError, TypeError):
+                    dv = 0.0
+                try:
+                    da = max(-0.4, min(0.4, float(md.get("arousal", 0.0) or 0.0)))
+                except (ValueError, TypeError):
+                    da = 0.0
+                v_prev = float(b_st.get("valence", mu_v))
+                a_prev = float(b_st.get("arousal", mu_a))
+                m_ts = float(b_st.get("mood_ts", now_val) or now_val)
+                v_new, a_new = ou_decay_mood(
+                    v_prev, a_prev, max(0.0, now_val - m_ts),
+                    mu_v=mu_v, mu_a=mu_a, delta_v=dv, delta_a=da,
+                )
+                b_st["valence"] = v_new
+                b_st["arousal"] = a_new
+                b_st["mood_ts"] = now_val
+
                 mood_val = str(b_in.get("mood", "") or "").strip()
                 if mood_val:
                     b_st["mood"] = mood_val[:60]
@@ -1746,6 +2179,35 @@ async def run_subconscious_cognitive_turn(
                         arcs.append({"text": arc_val[:85], "ttl": 8})
                     b_st["arc_notes"] = arcs[-2:]
                 b_st["updated_at"] = now_val
+
+                # Sync non-leader bots via lightweight leader nudges + deterministic OU decay tick
+                nudges_by_bot: dict[str, tuple[float, float]] = {}
+                for n_item in (parsed.get("other_bot_mood_nudges") or []):
+                    if isinstance(n_item, dict) and n_item.get("bot"):
+                        try:
+                            nv = max(-0.3, min(0.3, float(n_item.get("valence", 0.0) or 0.0)))
+                            na = max(-0.3, min(0.3, float(n_item.get("arousal", 0.0) or 0.0)))
+                            nudges_by_bot[str(n_item["bot"]).strip().lower()] = (nv, na)
+                        except (ValueError, TypeError):
+                            pass
+                for ob_name in (other_bot_names or []):
+                    ob_clean = str(ob_name or "").strip()
+                    if not ob_clean or ob_clean.lower() == my_bot_name.strip().lower():
+                        continue
+                    ob_st = ch_b.setdefault(ob_clean, {})
+                    ob_mu_v, ob_mu_a = get_bot_mood_baseline(ob_clean)
+                    ob_dv, ob_da = nudges_by_bot.get(ob_clean.lower(), (0.0, 0.0))
+                    ob_vp = float(ob_st.get("valence", ob_mu_v))
+                    ob_ap = float(ob_st.get("arousal", ob_mu_a))
+                    ob_ts = float(ob_st.get("mood_ts", now_val) or now_val)
+                    ob_vn, ob_an = ou_decay_mood(
+                        ob_vp, ob_ap, max(0.0, now_val - ob_ts),
+                        mu_v=ob_mu_v, mu_a=ob_mu_a, delta_v=ob_dv, delta_a=ob_da,
+                    )
+                    ob_st["valence"] = ob_vn
+                    ob_st["arousal"] = ob_an
+                    ob_st["mood_ts"] = now_val
+                    ob_st["updated_at"] = now_val
 
             # Episodic Session Chapters
             cnt_map = cache.setdefault("_episodic_msg_counter", {})

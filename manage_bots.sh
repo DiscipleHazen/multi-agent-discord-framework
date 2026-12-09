@@ -6,10 +6,10 @@
 #   - Automatically detects and uses the repository root .venv/bin/python when
 #     present (exporting VIRTUAL_ENV and PATH for child bot processes).
 #   - Launches orchestrator.py + Web-UI detached in the background (nohup + setsid
-#     + disown) on 0.0.0.0:8765 so you can close your SSH terminal and keep bots
+#     + disown) on 127.0.0.1:8765 so you can close your SSH terminal and keep bots
 #     and the Web-UI running 24/7.
 #   - Relaunching ./manage_bots.sh detects the running daemon, prints your live
-#     LAN / Localhost / Tunnel Magic Admin Links, and gives you a 1-key menu to
+#     Localhost / Tunnel Magic Admin Links, and gives you a 1-key menu to
 #     Shut Down, Restart, or Tail Logs.
 #   - Also supports direct CLI flags:
 #       ./manage_bots.sh start [--autostart] [--tunnel]
@@ -89,29 +89,19 @@ get_running_pid() {
 
 print_connection_info() {
     "$PYTHON_BIN" - "$STATE_FILE" "$ENV_FILE" "$PID_FILE" <<'PYEOF'
-import json, os, socket, sys
+import json, os, sys
 
 state_file, env_file, pid_file = sys.argv[1], sys.argv[2], sys.argv[3]
 port = 8765
 local_url = f"http://127.0.0.1:{port}"
-lan_url = ""
 pub_url = ""
-
-def get_lan_ip():
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
-    except Exception:
-        return "127.0.0.1"
 
 if os.path.exists(pid_file):
     try:
         with open(pid_file, "r", encoding="utf-8") as f:
             pd = json.load(f)
             port = pd.get("port") or port
-            local_url = pd.get("local_url") or f"http://127.0.0.1:{port}"
-            lan_url = pd.get("lan_url") or ""
+            local_url = f"http://127.0.0.1:{port}"
     except Exception:
         pass
 
@@ -122,14 +112,10 @@ if os.path.exists(state_file):
             wi = sd.get("_webui_control_plane_info", {})
             if isinstance(wi, dict):
                 port = wi.get("port") or port
-                local_url = wi.get("local_url") or local_url
-                lan_url = wi.get("lan_url") or lan_url
+                local_url = f"http://127.0.0.1:{port}"
                 pub_url = wi.get("public_url") or ""
     except Exception:
         pass
-
-if not lan_url:
-    lan_url = f"http://{get_lan_ip()}:{port}"
 
 token = ""
 if os.path.exists(env_file):
@@ -142,7 +128,6 @@ if os.path.exists(env_file):
         pass
 
 sfx = f"/?token={token}" if token else ""
-print(f"   • LAN / Wi-Fi Magic Link:   {lan_url}{sfx}")
 print(f"   • Localhost / SSH Link:     {local_url}{sfx}")
 if pub_url:
     print(f"   • Public HTTPS Tunnel Link: {pub_url}{sfx}")
@@ -169,9 +154,9 @@ start_daemon() {
 
     rm -f "$PID_FILE" 2>/dev/null || true
     if command -v setsid >/dev/null 2>&1; then
-        nohup setsid "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 0.0.0.0 "$@" >> "$LOG_FILE" 2>&1 < /dev/null &
+        nohup setsid "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 127.0.0.1 "$@" </dev/null >> "$LOG_FILE" 2>&1 &
     else
-        nohup "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 0.0.0.0 "$@" >> "$LOG_FILE" 2>&1 < /dev/null &
+        nohup "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 127.0.0.1 "$@" </dev/null >> "$LOG_FILE" 2>&1 &
     fi
     local bg_pid=$!
     disown "$bg_pid" 2>/dev/null || true
@@ -285,7 +270,7 @@ case "${1:-}" in
         shift
         stop_daemon
         echo "🖥️  Starting Orchestrator in Foreground Console Mode (Ctrl+C to stop)..."
-        exec "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 0.0.0.0 "$@"
+        exec "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 127.0.0.1 "$@"
         ;;
 esac
 
@@ -335,7 +320,7 @@ else
         1|"") start_daemon ;;
         2) start_daemon --autostart ;;
         3) start_daemon --tunnel ;;
-        4) exec "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 0.0.0.0 ;;
+        4) exec "$PYTHON_BIN" -u "$ORCHESTRATOR_PATH" --host 127.0.0.1 ;;
         5) exec "$PYTHON_BIN" "$TEST_SUITE_PATH" ;;
         *) echo "Exited." ;;
     esac

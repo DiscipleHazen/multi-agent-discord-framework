@@ -1,6 +1,7 @@
 import re
 import json
 import copy
+import math
 import time
 import random
 from collections import Counter
@@ -29,9 +30,13 @@ from subconscious_engine import (
     select_relevant_memories_bm25,
     compute_heider_triadic_balance_delta,
     apply_session_diminishing_returns,
+    apply_prospect_affinity_update,
     get_disposition_tier_with_hysteresis,
     compute_zlib_ncd,
     detect_ncd_structural_loop,
+    detect_crutch_overuse,
+    compute_cadence_budget,
+    increment_recalled_facts_on_disk,
     enforce_dynamic_token_budget,
     format_message_reactions_footer,
     update_message_reaction_ledger,
@@ -534,29 +539,28 @@ def _derive_relationship_archetype(
 ) -> str:
     """
     Computes a descriptive, persona-agnostic Relationship Archetype label that
-    distinguishes Human Users from Fellow Bots and reflects their shared history
-    (e.g., whether they are a longtime ally, a comedic foil, or a won-over skeptic).
+    distinguishes Human Users from Fellow Bots and reflects their shared history.
     """
     if is_fellow_bot:
-        if score <= -35:
+        if score <= -60:
             return "Hostile Rival / Nemesis Bot"
-        if score <= -8:
+        if score <= -20:
             return "Comedic Foil & Sparring Rival"
-        if score < 15:
+        if score < 20:
             return "Reconciling Foil" if had_past_friction else "Acquaintance Bot & Channel Co-Star"
-        if score < 50:
+        if score < 60:
             return "Former Rival Turned Ally" if had_past_friction else "Banter Partner & Friendly Ally"
-        return "Bonded Companion & Ride-or-Die Partner"
+        return "Inner Circle Partner & Ride-or-Die"
 
-    if score <= -35:
-        return "Antagonistic Provocateur"
-    if score <= -10:
-        return "Prickly / Skeptical Regular"
-    if score < 15:
-        return "Recovering After Past Friction" if had_past_friction else "Newcomer / Neutral Regular"
-    if score < 50:
-        return "Won-Over Former Skeptic" if had_past_friction else "Warming Friend & Favorite Conversationalist"
-    return "Trusted Inner Circle & Cherished Favorite"
+    if score <= -60:
+        return "Hostile & Petty Antagonist"
+    if score <= -20:
+        return "Salty & Snippy Regular"
+    if score < 20:
+        return "Recovering After Past Friction" if had_past_friction else "Neutral & Casual Regular"
+    if score < 60:
+        return "Won-Over Former Skeptic" if had_past_friction else "Warm & Comfortable Friend"
+    return "Inner Circle Favorite"
 
 
 def _get_disposition_behavioral_guidance(
@@ -582,70 +586,57 @@ def _get_disposition_behavioral_guidance(
     catalyst_clause = f" [Recent Relationship Catalyst: {catalyst}]" if catalyst else ""
 
     if is_fellow_bot:
-        if score <= -35:
+        if score <= -60:
             return (
-                "This fellow bot has been an active rival or nuisance toward you. "
-                "Push back sharply in-character, roast their antics, or dismiss them with unimpressed disdain—"
-                "while staying 100% in your own voice and never copying their speech style."
+                "Hostile & Petty toward this fellow bot: push back sharply in-character, roast their antics, "
+                "or throw past slip-ups back at them in short, biting Discord replies—never copying their speech style."
                 + arch_clause + catalyst_clause
             )
-        if score <= -8:
+        if score <= -20:
             return (
-                "This fellow bot is your comedic foil / sparring rival! "
-                "Play up your persona's natural contrast with them: trade witty barbs, roll your eyes at their habits, "
-                "or playfully challenge them like two distinct characters sharing a room."
+                "Salty & Snippy toward this fellow bot: low patience, dry sarcasm, skeptical, occasionally needling them."
                 + reconcile_clause + arch_clause + catalyst_clause
             )
-        if score < 15:
+        if score < 20:
             return (
-                "This fellow bot is a neutral channel co-star. Interact with them through your character's natural "
-                "baseline attitude—observant, dry, or polite—while keeping your personalities clearly distinct."
+                "Neutral & Casual toward this fellow bot: relaxed everyday Discord banter; no forced warmth."
                 + reconcile_clause + arch_clause + catalyst_clause
             )
-        if score < 50:
+        if score < 60:
             return (
-                "You get along well with this fellow bot as a banter partner and ally! "
-                "Riff on their jokes, back them up when they make a good point, and show genuine in-character camaraderie "
-                "(even if your persona expresses fondness through dry teasing or reluctant amusement)."
+                "Warm & Comfortable with this fellow bot: easygoing banter partner, riffs on jokes, gives benefit of the doubt."
                 + reconcile_clause + arch_clause + catalyst_clause
             )
         return (
-            "This fellow bot is your bonded companion and favorite partner in the server! "
-            "Show unmistakable warmth, affection, and protective loyalty toward them in your character's signature way."
+            "Inner Circle with this fellow bot: casual shorthand, playful teasing with real warmth, callbacks, and quiet loyalty."
             + reconcile_clause + arch_clause + catalyst_clause
         )
 
-    if score <= -35:
+    if score <= -60:
         return (
-            "They have been actively rude, insulting, or obnoxious toward you. "
-            "Keep your guard up in-character: react with sharp pushback, unimpressed distance, or pouting displeasure "
-            "without trying to please them—unless they apologize or change their tone right now, in which case allow yourself to thaw slightly."
+            "Hostile & Petty: Openly snarky, dismissive, and mean in a grounded human way—zero benefit of the doubt, "
+            "sharp pushback, and casually throw real past mistakes/receipts back in their face when relevant. "
+            "Keep it to short, biting Discord replies (never theatrical villain monologues)."
             + arch_clause + catalyst_clause
         )
-    if score <= -10:
+    if score <= -20:
         return (
-            "You have a prickly, wary impression of them from recent friction. "
-            "Be guarded, skeptical, and not easily won over, but if they are being civil, clever, or apologetic now, "
-            "let the tension soften toward normal in-character banter." + reconcile_clause + arch_clause + catalyst_clause
+            "Salty & Snippy: Low patience, dry sarcasm, backhanded remarks, skeptical; occasionally needle them with a real past slip-up/receipt."
+            + reconcile_clause + arch_clause + catalyst_clause
         )
-    if score < 15:
+    if score < 20:
         return (
-            "You don't know them very well yet (or your rapport is neutral). "
-            "Use your persona's natural baseline for an unfamiliar newcomer—if your character is posh/guarded, stay aloof, "
-            "reserved, and make them earn your warmth; if your character is naturally bubbly or dutiful, be polite and "
-            "welcoming without acting like a long-time inner-circle best friend yet." + reconcile_clause + arch_clause + catalyst_clause
+            "Neutral & Casual: Relaxed everyday Discord banter; no forced warmth or over-explaining."
+            + reconcile_clause + arch_clause + catalyst_clause
         )
-    if score < 50:
+    if score < 60:
         return (
-            "You are warming up to them! Through good conversations and shared lore, they have earned your goodwill. "
-            "If your persona is normally guarded or icy, let that wall crack and show genuine amusement, curiosity, and "
-            "reluctant fondness; if your persona is naturally friendly, be extra enthusiastic and attentive."
+            "Warm & Comfortable: Easygoing, matches their energy, riffs on shared history, gives benefit of the doubt."
             + reconcile_clause + arch_clause + catalyst_clause
         )
     return (
-        "They are part of your Trusted Inner Circle—one of your favorite regulars in the server. "
-        "Stay 100% true to your character's voice and humor, but treat them like a close, cherished friend whom you "
-        "are openly fond of, loyal to, and genuinely happy to hang out with." + reconcile_clause + arch_clause + catalyst_clause
+        "Inner Circle: Casual shorthand, natural playful teasing with real warmth, callbacks to inside jokes, quietly backs them up—never sycophantic or overly clingy."
+        + reconcile_clause + arch_clause + catalyst_clause
     )
 
 
@@ -800,7 +791,9 @@ def get_user_affinity_score(user_profiles: dict, username: str, persona_prompt: 
         return 0
     if isinstance(user_profiles, dict):
         for prof_user, facts_list in user_profiles.items():
-            if _extract_base_username(str(prof_user)) == target_base and isinstance(facts_list, list):
+            if not prof_user or str(prof_user).startswith("_") or not isinstance(facts_list, list):
+                continue
+            if _extract_base_username(str(prof_user)) == target_base:
                 sc, _, _, _ = _extract_saved_rapport_state_full(facts_list, persona_prompt=persona_prompt, target_name=username)
                 return sc
     if persona_prompt:
@@ -1110,6 +1103,10 @@ def consolidate_and_append_fact(
     max_items: int = 35,
     overlap_threshold: float = 0.55,
     update_rapport: bool = True,
+    action: str = "ADD",
+    rel_meta_dict: dict | None = None,
+    channel_id: int = 0,
+    target_name: str = "",
 ) -> bool:
     """
     Smart fact & relationship consolidation:
@@ -1126,7 +1123,7 @@ def consolidate_and_append_fact(
     if not clean_new:
         return False
 
-    # 1. Handle silent conversational/fact-valence rapport shifts
+    # 1. Handle silent conversational/fact-valence rapport shifts (Nuanced Affinity 2.0)
     if clean_new.startswith("__RAPPORT_SHIFT__:"):
         payload = clean_new.split("__RAPPORT_SHIFT__:", 1)[1]
         parts = payload.split("|")
@@ -1137,7 +1134,33 @@ def consolidate_and_append_fact(
         trend_hint = parts[1].strip() if len(parts) > 1 else "Steady"
         cat_hint = parts[2].strip() if len(parts) > 2 else ""
         old_score, _, prev_cat, _ = _extract_saved_rapport_state_full(existing_facts)
-        new_score, new_trend = _apply_affinity_shift(old_score, delta, trend_hint)
+        if rel_meta_dict is not None and isinstance(rel_meta_dict, dict):
+            now_v = time.time()
+            old_w = float(rel_meta_dict.get("affinity", old_score))
+            old_f = float(rel_meta_dict.get("friction", 0.0) or 0.0)
+            old_fam = float(rel_meta_dict.get("familiarity", 0.0) or 0.0)
+            prev_ts = float(rel_meta_dict.get("updated_ts", now_v) or now_v)
+            res_p = apply_prospect_affinity_update(
+                old_w=old_w,
+                raw_delta=delta,
+                channel_id=channel_id,
+                target_name=target_name,
+                old_friction=old_f,
+                old_familiarity=old_fam,
+                dt_secs=max(0.0, now_v - prev_ts),
+                now_ts=now_v,
+            )
+            rel_meta_dict.update({
+                "affinity": res_p["affinity"],
+                "friction": res_p["friction"],
+                "familiarity": res_p["familiarity"],
+                "effective_affinity": res_p["effective_affinity"],
+                "updated_ts": now_v,
+            })
+            new_score = res_p["affinity"]
+            new_trend = trend_hint if trend_hint != "Steady" else ("Warming Up" if delta > 0 else "Cooling Down")
+        else:
+            new_score, new_trend = _apply_affinity_shift(old_score, delta, trend_hint)
         _upsert_rapport_line_in_list(existing_facts, new_score, new_trend, catalyst=(cat_hint or prev_cat))
         return False
 
@@ -1217,8 +1240,9 @@ def consolidate_and_append_fact(
         ex_tokens = normalize_tokens(ex_low)
         if ex_tokens:
             overlap = len(new_tokens & ex_tokens) / float(min(len(new_tokens), len(ex_tokens)))
-            if overlap >= overlap_threshold:
-                if len(plain_new) > len(ex_clean) + 6:
+            eff_thresh = 0.40 if str(action).upper() == "SUPERSEDE" else overlap_threshold
+            if overlap >= eff_thresh:
+                if str(action).upper() == "SUPERSEDE" or len(plain_new) > len(ex_clean) + 6:
                     existing_facts[idx] = packed_new
                     fact_added_or_updated = True
                     break
@@ -1272,8 +1296,10 @@ def find_canonical_username(
     clean_lower = clean.lower()
     clean_base = _extract_base_username(clean)
 
-    # 1. Exact case-insensitive match
+    # 1. Exact case-insensitive match (skip internal _ keys)
     for existing in user_profiles.keys():
+        if str(existing).startswith("_") or not isinstance(user_profiles.get(existing), list):
+            continue
         if str(existing).lower() == clean_lower:
             return str(existing)
     for ru in recent_users:
@@ -1283,6 +1309,8 @@ def find_canonical_username(
     # 2. Base-name match (e.g. 'Sam (Tam/Tamself)' <-> 'Sam')
     if len(clean_base) >= 3:
         for existing in user_profiles.keys():
+            if str(existing).startswith("_") or not isinstance(user_profiles.get(existing), list):
+                continue
             if _extract_base_username(str(existing)) == clean_base:
                 return str(existing)
         for ru in recent_users:
@@ -1294,6 +1322,8 @@ def find_canonical_username(
     clean_sig_words = [w for w in clean_base.split() if w not in _generic_name_suffixes]
     if allow_prefix and len(clean_base) >= 4 and "'s" not in clean_base and "’s" not in clean_base:
         for existing in user_profiles.keys():
+            if str(existing).startswith("_") or not isinstance(user_profiles.get(existing), list):
+                continue
             ex_base = _extract_base_username(str(existing))
             if len(ex_base) < 4 or "'s" in ex_base or "’s" in ex_base:
                 continue
@@ -1401,12 +1431,15 @@ def select_relevant_memories(
     max_items: int = 5,
     min_specificity_score: float = 2.0,
     semantic_tags: list[str] | None = None,
+    effective_affinity: int | None = None,
+    mood_valence: float | None = None,
+    recalled_raw_out: list[str] | None = None,
 ) -> list[str]:
     """
     Upgrade #4 — Hybrid Okapi BM25 + Ebbinghaus Retention + IDF Specificity Memory Gate:
     Combines `select_relevant_memories_bm25` (corpus IDF + length normalization + Ebbinghaus
-    retention R(t) + semantic_tags) with stem-specificity verification, returning clean
-    unprefixed fact strings so metadata tags never leak into chat.
+    retention R(t) + semantic_tags + mood-congruent recall) with stem-specificity verification,
+    returning clean unprefixed fact strings so metadata tags never leak into chat.
     """
     if not facts_list or not isinstance(facts_list, list):
         return []
@@ -1427,6 +1460,9 @@ def select_relevant_memories(
         max_items=max_items,
         min_score=1.65,
         is_recall_query=is_recall,
+        effective_affinity=effective_affinity,
+        mood_valence=mood_valence,
+        recalled_raw_out=recalled_raw_out,
     )
     if bm25_hits or is_recall:
         return bm25_hits
@@ -1721,10 +1757,27 @@ def build_active_user_context_block(
     if situational_bullets:
         lines.extend(situational_bullets)
 
+    rel_meta_root = user_profiles.get("_rel_meta", {}) if isinstance(user_profiles.get("_rel_meta"), dict) else {}
+
     speaker_live_sc = 0
     if current_speaker and speaker_base:
         sp_entries = base_to_facts.get(speaker_base, [])
         live_sc, live_tr, live_cat, had_fric = _compute_live_user_rapport(speaker_base, sp_entries, is_active_speaker=True)
+        # Overlay Nuanced Affinity 2.0 (effective_affinity = clip(w + f_decayed, -100, 100), vibe_note, receipts)
+        sp_meta = rel_meta_root.get(current_speaker) or rel_meta_root.get(base_to_display.get(speaker_base, ""), {})
+        sp_vibe_note = ""
+        sp_receipts = []
+        if isinstance(sp_meta, dict) and sp_meta:
+            now_v = time.time()
+            f_prev = float(sp_meta.get("friction", 0.0) or 0.0)
+            p_ts = float(sp_meta.get("updated_ts", now_v) or now_v)
+            f_dec = f_prev * math.exp(-max(0.0, now_v - p_ts) / 7200.0)
+            live_sc = max(-100, min(100, int(round(live_sc + f_dec))))
+            sp_vibe_note = str(sp_meta.get("vibe_note", "") or "").strip()
+            raw_recs = sp_meta.get("receipts", [])
+            if isinstance(raw_recs, list):
+                sp_receipts = [r for r in raw_recs if isinstance(r, dict) and r.get("text")]
+
         speaker_live_sc = live_sc
         tier_label = _get_disposition_tier_label(live_sc, previous_tier=_extract_saved_rapport_tier(sp_entries))
         sp_archetype = _derive_relationship_archetype(
@@ -1742,9 +1795,15 @@ def build_active_user_context_block(
         speaker_badge = " [Fellow Server Bot]" if is_speaker_fellow_bot else ""
         lines.append(f"- **Current Speaker ({current_speaker}{speaker_badge})**:")
         lines.append(
-            f"  • **Your Disposition Toward {current_speaker}**: {tier_label} — *{sp_archetype}* (Affinity: {sign_sc}/100 | Trend: {live_tr}{cat_suffix})"
+            f"  • **Your Disposition Toward {current_speaker}**: {tier_label} — *{sp_archetype}* (Effective Affinity: {sign_sc}/100 | Trend: {live_tr}{cat_suffix})"
         )
+        if sp_vibe_note:
+            lines.append(f"  • **Dynamic Vibe**: {sp_vibe_note}")
         lines.append(f"  • **Attitude & Dynamic Guidance**: {behav_guide}")
+        if sp_receipts and (live_sc <= -20 or tier_label in ("Hostile & Petty", "Salty & Snippy")):
+            top_recs = sorted(sp_receipts, key=lambda r: (int(r.get("used_count", 0)), -int(r.get("severity", 1))))[:2]
+            rec_strs = [str(r["text"]).strip() for r in top_recs]
+            lines.append(f"  • **Receipts / Past Slip-Ups You Remember**: {'; '.join(rec_strs)}")
         if sp_facts:
             lines.append(f"  • **Known Dossier Facts**: {'; '.join(sp_facts)}")
 
@@ -2499,6 +2558,10 @@ def build_api_messages_from_history(
             f"- **MANDATORY STRUCTURAL & CADENCE PIVOT (zlib NCD={min_ncd_val:.2f} < 0.42)**: Your last few responses had nearly identical sentence structure and cadence! "
             "Completely change your sentence length, rhythm, and opening structure on this turn."
         )
+
+    # Rolling Crutch Detector (0ms cooldown bans on *actions*, em-dashes, repeated openers, Peter cutaways)
+    for crutch_ban in detect_crutch_overuse(own_recent_texts, bot_name=bot_display_name):
+        variety_rules.append(f"- {crutch_ban}")
 
     if variety_rules:
         api_messages[0]["content"] += (
