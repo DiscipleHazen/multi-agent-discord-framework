@@ -1,3 +1,4 @@
+import os
 import re
 import json
 import time
@@ -90,6 +91,42 @@ _MAX_VISION_HASH_ITEMS = 160
 _DHASH_HAMMING_THRESHOLD = 5
 
 
+def _cache_vision_summary(img_hash: str, img_dhash: int | None, summary_val: str):
+    """Thread-safely stores a Vision summary in bounded SHA-256 and dHash caches."""
+    if not summary_val:
+        return
+    with _VISION_CACHE_LOCK:
+        if img_hash:
+            if len(_VISION_HASH_CACHE) >= _MAX_VISION_HASH_ITEMS and img_hash not in _VISION_HASH_CACHE:
+                _VISION_HASH_CACHE.pop(next(iter(_VISION_HASH_CACHE)), None)
+            _VISION_HASH_CACHE[img_hash] = summary_val
+        if img_dhash is not None:
+            if len(_VISION_DHASH_CACHE) >= _MAX_VISION_HASH_ITEMS and img_dhash not in _VISION_DHASH_CACHE:
+                _VISION_DHASH_CACHE.pop(next(iter(_VISION_DHASH_CACHE)), None)
+            _VISION_DHASH_CACHE[img_dhash] = summary_val
+
+
+def _extract_choice_text(res) -> str:
+    """Safely extracts non-empty message.content from an OpenAI-compatible HTTP 200 Response."""
+    if not res or getattr(res, "status_code", None) != 200:
+        return ""
+    try:
+        data = res.json()
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message")
+            if isinstance(msg, dict):
+                return (msg.get("content") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _is_qwen3_thinking_model(model_name: str) -> bool:
+    low = (model_name or "").lower()
+    return "qwen3" in low and "instruct" not in low
+
+
 def _stem_visual_token(w: str) -> str:
     """Normalizes singular/plural visual nouns ('clouds' -> 'cloud', 'tacos' -> 'taco') for overlap checks."""
     if len(w) <= 3:
@@ -167,7 +204,7 @@ def lookup_perceptual_vision_cache(
         with _VISION_CACHE_LOCK:
             for cand_dhash, summary_val in _VISION_DHASH_CACHE.items():
                 if dhash_hamming_distance(img_dhash, cand_dhash) <= hamming_threshold:
-                    _VISION_HASH_CACHE[img_hash] = summary_val
+                    _cache_vision_summary(img_hash, None, summary_val)
                     return summary_val, img_hash, img_dhash
 
         if shared_image_cache_file:
@@ -183,9 +220,7 @@ def lookup_perceptual_vision_cache(
                         except ValueError:
                             continue
                         if dhash_hamming_distance(img_dhash, cand_dhash) <= hamming_threshold:
-                            with _VISION_CACHE_LOCK:
-                                _VISION_HASH_CACHE[img_hash] = summary_val
-                                _VISION_DHASH_CACHE[img_dhash] = summary_val
+                            _cache_vision_summary(img_hash, img_dhash, summary_val)
                             return summary_val, img_hash, img_dhash
             except Exception:
                 pass
@@ -209,8 +244,8 @@ async def summarize_image_for_memory(
     if not image_bytes:
         return ""
 
-    cached_summary, img_hash, img_dhash = lookup_perceptual_vision_cache(
-        image_bytes, shared_image_cache_file=shared_image_cache_file
+    cached_summary, img_hash, img_dhash = await asyncio.to_thread(
+        lookup_perceptual_vision_cache, image_bytes, shared_image_cache_file
     )
     if cached_summary:
         return cached_summary
@@ -238,7 +273,7 @@ async def summarize_image_for_memory(
 
     endpoint_label = api_url.rsplit("/", 1)[-1] if api_url else "completions"
     primary_circuit_open = is_model_circuit_open(f"{endpoint_label}:{vision_model}")
-    res = None
+    desc = ""
     if not primary_circuit_open:
         res = await post_with_backoff(
             api_url,
@@ -248,7 +283,8 @@ async def summarize_image_for_memory(
             max_retries=2,
             bot_name="VisionCache"
         )
-    if res is None or res.status_code in (429, 500, 502, 503, 504):
+        desc = _extract_choice_text(res)
+    if not desc:
         ranked_vision_fallbacks = rank_models_by_ewma_latency(FALLBACK_VISION_MODELS, endpoint_label)
         for fb_v_model in ranked_vision_fallbacks:
             if fb_v_model == vision_model:
@@ -262,40 +298,29 @@ async def summarize_image_for_memory(
                 max_retries=1,
                 bot_name="VisionCache"
             )
-            if res is not None and res.status_code == 200:
+            desc = _extract_choice_text(res)
+            if desc:
                 break
 
-    if res and res.status_code == 200:
-        try:
-            desc = res.json().get("choices", [{}])[0].get("message", {}).get("content", "").strip()
-            desc = WHITESPACE_COLLAPSE_REGEX.sub(' ', desc)
-            if desc:
-                formatted_desc = f"[Attached Media Description: {desc}]"
-                with _VISION_CACHE_LOCK:
-                    if len(_VISION_HASH_CACHE) >= _MAX_VISION_HASH_ITEMS:
-                        _VISION_HASH_CACHE.pop(next(iter(_VISION_HASH_CACHE)), None)
-                    _VISION_HASH_CACHE[img_hash] = formatted_desc
-                    if img_dhash is not None:
-                        if len(_VISION_DHASH_CACHE) >= _MAX_VISION_HASH_ITEMS:
-                            _VISION_DHASH_CACHE.pop(next(iter(_VISION_DHASH_CACHE)), None)
-                        _VISION_DHASH_CACHE[img_dhash] = formatted_desc
+    if desc:
+        desc = WHITESPACE_COLLAPSE_REGEX.sub(' ', desc)
+        formatted_desc = f"[Attached Media Description: {desc}]"
+        _cache_vision_summary(img_hash, img_dhash, formatted_desc)
 
-                if shared_image_cache_file and img_dhash is not None:
-                    dhash_hex = f"{img_dhash:016x}"
-                    def _save_dhash(cache_d):
-                        dh_map = cache_d.setdefault("_dhash_vision_cache", {})
-                        if not isinstance(dh_map, dict):
-                            dh_map = {}
-                        dh_map[dhash_hex] = formatted_desc
-                        if len(dh_map) > 200:
-                            for old_k in list(dh_map.keys())[:-200]:
-                                dh_map.pop(old_k, None)
-                        cache_d["_dhash_vision_cache"] = dh_map
-                        return cache_d
-                    update_json_file(shared_image_cache_file, {}, _save_dhash)
-                return formatted_desc
-        except Exception as e:
-            print(f"[ERROR] Vision JSON parse error: {e}")
+        if shared_image_cache_file and img_dhash is not None:
+            dhash_hex = f"{img_dhash:016x}"
+            def _save_dhash(cache_d):
+                dh_map = cache_d.setdefault("_dhash_vision_cache", {})
+                if not isinstance(dh_map, dict):
+                    dh_map = {}
+                dh_map[dhash_hex] = formatted_desc
+                if len(dh_map) > 200:
+                    for old_k in list(dh_map.keys())[:-200]:
+                        dh_map.pop(old_k, None)
+                cache_d["_dhash_vision_cache"] = dh_map
+                return cache_d
+            await asyncio.to_thread(update_json_file, shared_image_cache_file, {}, _save_dhash)
+        return formatted_desc
     return ""
 
 
@@ -449,37 +474,50 @@ async def get_contextual_emojis(
         if image_bytes
         else (FALLBACK_TEXT_MODELS[0] if FALLBACK_TEXT_MODELS else model)
     )
-    if is_model_circuit_open(f"{endpoint_label}:{active_emoji_model}"):
-        fb_list = rank_models_by_ewma_latency(
-            FALLBACK_VISION_MODELS if image_bytes else (list(FALLBACK_TEXT_MODELS) + [model]),
-            endpoint_label,
-        )
-        for fb_m in fb_list:
-            if fb_m != active_emoji_model and not is_model_circuit_open(f"{endpoint_label}:{fb_m}"):
-                active_emoji_model = fb_m
-                break
-
-    payload = {
-        "model": active_emoji_model,
-        "messages": [
-            {"role": "system", "content": system_message},
-            {"role": "user", "content": user_content}
-        ],
-        "temperature": 0.85,
-        "max_tokens": 65
-    }
-
-    res = await post_with_backoff(
-        api_url,
-        headers={"Authorization": f"Bearer {api_key}"},
-        json_payload=payload,
-        timeout=20,
-        max_retries=2,
-        bot_name=bot_name
+    candidate_pool = rank_models_by_ewma_latency(
+        FALLBACK_VISION_MODELS if image_bytes else (list(FALLBACK_TEXT_MODELS) + [model]),
+        endpoint_label,
     )
-    if res and res.status_code == 200:
+    ordered_models = [active_emoji_model] + [m for m in candidate_pool if m != active_emoji_model]
+
+    raw_json = ""
+    for idx_m, cand_model in enumerate(ordered_models):
+        if idx_m == 0 and is_model_circuit_open(f"{endpoint_label}:{cand_model}"):
+            continue
+        if idx_m > 0 and is_model_circuit_open(f"{endpoint_label}:{cand_model}"):
+            continue
+
+        if isinstance(user_content, str) and _is_qwen3_thinking_model(cand_model):
+            cand_user_content = f"/no_think\n{user_content}"
+        else:
+            cand_user_content = user_content
+
+        payload = {
+            "model": cand_model,
+            "messages": [
+                {"role": "system", "content": system_message},
+                {"role": "user", "content": cand_user_content}
+            ],
+            "temperature": 0.85,
+            "max_tokens": 65
+        }
+        if _is_qwen3_thinking_model(cand_model):
+            payload["reasoning_effort"] = "none"
+
+        res = await post_with_backoff(
+            api_url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            json_payload=payload,
+            timeout=20,
+            max_retries=2 if idx_m == 0 else 1,
+            bot_name=bot_name
+        )
+        raw_json = _extract_choice_text(res)
+        if raw_json:
+            break
+
+    if raw_json:
         try:
-            raw_json = res.json()["choices"][0]["message"]["content"].strip()
             candidates = []
             json_match = JSON_EMOJI_REGEX.search(raw_json)
             if json_match:
@@ -739,15 +777,12 @@ async def ensure_unique_image_prompt(
         max_retries=2,
         bot_name=bot_name
     )
-    if res and res.status_code == 200:
-        try:
-            new_p = res.json().get("choices", [{}])[0].get("message", {}).get("content", "").strip()
-            new_p = MEDIA_TAG_WRAP_STRIP_REGEX.sub('', new_p).strip(' "\'')
-            new_p = new_p.split("|")[0].strip()
-            if len(new_p) > 15:
-                return new_p
-        except Exception:
-            pass
+    new_p = _extract_choice_text(res)
+    if new_p:
+        new_p = MEDIA_TAG_WRAP_STRIP_REGEX.sub('', new_p).strip(' "\'')
+        new_p = new_p.split("|")[0].strip()
+        if len(new_p) > 15:
+            return new_p
 
     return img_prompt
 
@@ -869,9 +904,9 @@ async def ensure_unique_meme_captions(
         max_retries=2,
         bot_name=bot_name
     )
-    if res and res.status_code == 200:
+    raw_out = _extract_choice_text(res)
+    if raw_out:
         try:
-            raw_out = res.json().get("choices", [{}])[0].get("message", {}).get("content", "").strip()
             _, new_t, new_b = parse_meme_gen_tag(f"scene | {raw_out}")
             if new_t or new_b:
                 return new_t, new_b
@@ -958,15 +993,12 @@ async def synthesize_missing_image_prompt(
         max_retries=2,
         bot_name=bot_name
     )
-    if res and res.status_code == 200:
-        try:
-            synth = res.json().get("choices", [{}])[0].get("message", {}).get("content", "").strip()
-            synth = MEDIA_TAG_WRAP_STRIP_REGEX.sub('', synth).strip(' "\'')
-            synth = synth.split("|")[0].strip()
-            if len(synth) > 10:
-                return synth
-        except Exception:
-            pass
+    synth = _extract_choice_text(res)
+    if synth:
+        synth = MEDIA_TAG_WRAP_STRIP_REGEX.sub('', synth).strip(' "\'')
+        synth = synth.split("|")[0].strip()
+        if len(synth) > 10:
+            return synth
     if requested_subject:
         return f"High quality, vivid illustration of {requested_subject}, detailed lighting and atmospheric composition"
     if clean_reply_scene and len(clean_reply_scene) >= 8:
@@ -1017,8 +1049,10 @@ async def generate_image_attachment(
     if img_res.status_code == 200:
         try:
             img_data = img_res.json()
-            img_url = img_data.get("data", [{}])[0].get("url")
-            img_b64 = img_data.get("data", [{}])[0].get("b64_json")
+            data_list = img_data.get("data") if isinstance(img_data, dict) else None
+            first_item = data_list[0] if isinstance(data_list, list) and data_list and isinstance(data_list[0], dict) else {}
+            img_url = first_item.get("url")
+            img_b64 = first_item.get("b64_json")
             raw_img_bytes = None
             if img_url:
                 raw_img_bytes, _ = await safe_download_url_bytes(img_url, timeout=15)
@@ -1049,8 +1083,10 @@ async def generate_image_attachment(
                     cache_data["_generated_images"] = gen_hist[-35:]
                     return cache_data
 
-                update_json_file(shared_image_cache_file, {}, _record_gen)
+                await asyncio.to_thread(update_json_file, shared_image_cache_file, {}, _record_gen)
                 return image_file, None
+            print(f"[{bot_name}] [WARN] {err_prefix} Gen returned HTTP 200 with empty/undownloadable payload.")
+            return None, f"*({err_prefix} generation payload empty or download failed)*"
         except Exception as e:
             print(f"[{bot_name}] [ERROR] {err_prefix} Gen decode failed: {e}")
             return None, f"*({err_prefix} generation decode error)*"
@@ -1063,7 +1099,6 @@ async def generate_image_attachment(
         clean_err_txt = sanitize_api_error_text(str(err_txt), "Blocked or unavailable")
         print(f"[{bot_name}] [ERROR] {err_prefix} Gen failed: {img_res.status_code} ({clean_err_txt})")
         return None, f"*({err_prefix} generation failed | {img_res.status_code}: {clean_err_txt})*"
-    return None, None
 
 
 async def generate_voice_attachment(
@@ -1120,6 +1155,8 @@ async def generate_voice_attachment(
                 voice_bio = BytesIO(raw_audio_bytes)
                 voice_bio.seek(0)
                 return voice_bio, assistant_speech_content, None
+            print(f"[{bot_name}] [WARN] Voice API returned HTTP 200 with empty audio payload.")
+            return None, None, "*(Voice audio payload empty)*"
         except Exception as e:
             print(f"[{bot_name}] [ERROR] Voice decode error: {e}")
             return None, None, "*(Voice audio decode error)*"
@@ -1132,7 +1169,6 @@ async def generate_voice_attachment(
         clean_err_txt = sanitize_api_error_text(str(err_txt), "Provider busy")
         print(f"[{bot_name}] [ERROR] Voice API returned {voice_res.status_code}: {clean_err_txt}")
         return None, None, f"*(Voice generation error {voice_res.status_code}: {clean_err_txt})*"
-    return None, None, None
 
 
 async def synthesize_missing_meme_spec(
@@ -1185,9 +1221,9 @@ async def synthesize_missing_meme_spec(
         max_retries=2,
         bot_name=bot_name
     )
-    if res and res.status_code == 200:
+    synth = _extract_choice_text(res)
+    if synth:
         try:
-            synth = res.json().get("choices", [{}])[0].get("message", {}).get("content", "").strip()
             v_prompt, t_text, b_text = parse_meme_gen_tag(synth)
             if len(v_prompt) > 10 and (t_text or b_text):
                 return v_prompt, t_text, b_text
@@ -1229,8 +1265,9 @@ async def transcribe_voice_attachment(
 
     stt_url = "https://api.deepinfra.com/v1/openai/audio/transcriptions"
     circuit_key = f"transcriptions:{whisper_model}"
+    if is_model_circuit_open(circuit_key):
+        return ""
     clean_fname = os.path.basename(filename or "voice_note.ogg")
-    start_m = time.monotonic()
 
     def _post_multipart():
         return get_http_session().post(
@@ -1241,23 +1278,29 @@ async def transcribe_voice_attachment(
             timeout=(8, 25),
         )
 
-    try:
-        res = await asyncio.to_thread(_post_multipart)
-        elapsed = max(0.001, time.monotonic() - start_m)
-        if res is not None and res.status_code == 200:
-            record_model_outcome(circuit_key, success=True, elapsed_sec=elapsed)
-            data = res.json()
-            transcript = str(data.get("text", "") if isinstance(data, dict) else "").strip()
-            transcript = WHITESPACE_COLLAPSE_REGEX.sub(" ", transcript)
-            if transcript:
-                print(f"[{bot_name}] [WHISPER STT] Transcribed voice note ({len(audio_bytes)} bytes): '{transcript[:90]}'")
-                return transcript
-        else:
+    for attempt in range(2):
+        start_m = time.monotonic()
+        try:
+            res = await asyncio.to_thread(_post_multipart)
+            elapsed = max(0.001, time.monotonic() - start_m)
+            if res is not None and res.status_code == 200:
+                record_model_outcome(circuit_key, success=True, elapsed_sec=elapsed)
+                data = res.json()
+                transcript = str(data.get("text", "") if isinstance(data, dict) else "").strip()
+                transcript = WHITESPACE_COLLAPSE_REGEX.sub(" ", transcript)
+                if transcript:
+                    print(f"[{bot_name}] [WHISPER STT] Transcribed voice note ({len(audio_bytes)} bytes): '{transcript[:90]}'")
+                    return transcript
+                return ""
             record_model_outcome(circuit_key, success=False, elapsed_sec=elapsed)
             status_c = getattr(res, "status_code", "ERR")
-            print(f"[{bot_name}] [WARN] Whisper STT returned {status_c}")
-    except Exception as e:
-        elapsed = max(0.001, time.monotonic() - start_m)
-        record_model_outcome(circuit_key, success=False, elapsed_sec=elapsed)
-        print(f"[{bot_name}] [WARN] Whisper STT failed: {e}")
+            print(f"[{bot_name}] [WARN] Whisper STT returned {status_c} (attempt {attempt + 1}/2)")
+            if status_c not in (429, 500, 502, 503, 504):
+                break
+        except Exception as e:
+            elapsed = max(0.001, time.monotonic() - start_m)
+            record_model_outcome(circuit_key, success=False, elapsed_sec=elapsed)
+            print(f"[{bot_name}] [WARN] Whisper STT failed (attempt {attempt + 1}/2): {e}")
+        if attempt == 0:
+            await asyncio.sleep(0.8)
     return ""

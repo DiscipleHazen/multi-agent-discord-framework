@@ -7,7 +7,7 @@ from config import (
     BRACKET_EMOTE_REGEX, ASTERISK_EMOTE_EXTRACT_REGEX, ERROR_REPLY_STRIP_REGEX,
     IMAGE_DESC_STRIP_REGEX, MEME_GEN_REGEX, UNCLOSED_MEME_GEN_REGEX,
     LEARN_GENERAL_STRIP_REGEX, LEARN_USER_STRIP_REGEX, LEARN_STRIP_REGEX,
-    MEME_PLACEHOLDER_REGEX, INTENTIONAL_NO_RESPONSE_REGEX,
+    MEME_PLACEHOLDER_REGEX, MEME_PLACEHOLDER_SET, INTENTIONAL_NO_RESPONSE_REGEX,
     REACTION_FOOTER_STRIP_REGEX
 )
 
@@ -46,7 +46,7 @@ HALLUCINATED_MULTI_TURN_CUTOFF_REGEX = re.compile(
     r'(?:'
     r'\n\s*\[[^\]\n]{2,140}\]:'
     r'|\s+\[[a-zA-Z0-9_\-\.\s]{2,40}\((?:speaking to|Fellow Bot)[^\]\n]+\]:'
-    r'|\s+\*?[A-Z][a-zA-Z0-9_\-]{1,25}:\s+[^:\n]{2,80}?\*?\s*:\s+'
+    r'|\s+\*(?-i:[A-Z])[a-zA-Z0-9_\-]{1,25}:\s+[^:\n]{2,80}?\*\s*:\s+'
     r'|\s+:\s+(?:Oh\b|Clearly\b|Honestly\b|Wait\b|Well\b|Look\b|Please\b|No\b|Yes\b|I\b|You\b|\*[a-zA-Z])'
     r'|\s*\[?\*?\[?No response[\—\-\:][^\n\]]*\]?\*?'
     r')',
@@ -55,7 +55,7 @@ HALLUCINATED_MULTI_TURN_CUTOFF_REGEX = re.compile(
 
 # Strips echoed short user inputs at the very start of the bot's reply (e.g. `erm : *glances up*` or `um : *sighs*`)
 ECHOED_INPUT_PREFIX_REGEX = re.compile(
-    r'^\s*(?:[a-zA-Z0-9_\-]{1,20}\s*:\s*)+(?=\*|[A-Z"\'“])'
+    r'^\s*(?:[a-zA-Z0-9_\-]{1,20}\s+:\s*)+(?=\*|[A-Z"\'“])'
 )
 
 LEAKED_CONTEXT_TAG_REGEX = re.compile(
@@ -96,7 +96,7 @@ GENERIC_ASSISTANT_DRIFT_REGEX = re.compile(
 
 # Matches lines formatted like novel manuscripts where all spoken segments are wrapped in quotes around *emotes*
 NOVEL_QUOTED_LINE_REGEX = re.compile(
-    r'^(?:\s*(?:\*[^*]+\*|"[^"\n]+"|“[^”\n]+”|[?,.;!~]+|(?:>w<|>_<|\^w\^|:3|;3|OwO|UwU|owo|uwu|>\:\())[?,.;!~]*\s*)+$'
+    r'^(?:\s*(?:\*[^*]+\*|"[^"\n]+"|“[^”\n]+”|[?,.;!~]|>w<|>_<|\^w\^|:3|;3|OwO|UwU|owo|uwu|>\:\())+$'
 )
 STRAIGHT_QUOTED_SEGMENT_REGEX = re.compile(r'"([^"\n]+)"')
 CURLY_QUOTED_SEGMENT_REGEX = re.compile(r'“([^”\n]+)”')
@@ -128,7 +128,9 @@ STRUCTURED_LIST_LINE_REGEX = re.compile(r'^(?:\d+\.|[\-\*]\s+|```)')
 LEADING_ACTION_EMOTE_LINE_REGEX = re.compile(r'^\*[a-zA-Z][^*\n]{2,55}\*\s+\S+')
 DISCORD_CUSTOM_EMOJI_REGEX = re.compile(r'<a?:[a-zA-Z0-9_]+:\d+>')
 MULTI_SPACE_REGEX = re.compile(r'\s{2,}')
-SPACE_BEFORE_PUNCT_REGEX = re.compile(r'\s+([,.;!?])')
+HORIZONTAL_SPACE_REGEX = re.compile(r'[ \t]{2,}')
+FENCED_CODEBLOCK_SPLIT_REGEX = re.compile(r'(```[\s\S]*?```)')
+SPACE_BEFORE_PUNCT_REGEX = re.compile(r'[ \t]+([,.;!?])')
 INLINE_ASTERISK_ACTION_REGEX = re.compile(r'\*([^*]{1,40})\*')
 INLINE_BRACKET_ACTION_REGEX = re.compile(r'\[([^\]]{1,45})\]')
 
@@ -141,15 +143,6 @@ BOTTOM_CAPTION_PREFIX_REGEX = re.compile(
     r'^(?:short\s+)?(?:bottom\s*text|bottom\s*caption|bottom\s*punchline|bottom|caption\s*2|text\s*2|punchline)\s*:\s*',
     re.IGNORECASE
 )
-
-MEME_PLACEHOLDER_SET = frozenset({
-    "top text", "bottom text", "top caption", "bottom caption",
-    "short top caption", "short bottom punchline", "bottom punchline",
-    "short top text", "short bottom text", "caption 1", "caption 2",
-    "text 1", "text 2", "setup", "punchline", "insert top text",
-    "insert bottom text", "insert caption", "none", "n/a", "null",
-    "empty", "no text", "no caption", "blank"
-})
 
 
 def sanitize_api_error_text(raw_err: str, fallback: str = "Provider busy") -> str:
@@ -517,7 +510,7 @@ def _prune_excessive_inline_emotes(text: str, max_emotes: int = 2) -> str:
         return f"*{raw_inner}*"
 
     pruned = ASTERISK_EMOTE_EXTRACT_REGEX.sub(_filter_emote, text)
-    pruned = MULTI_SPACE_REGEX.sub(' ', pruned).strip()
+    pruned = HORIZONTAL_SPACE_REGEX.sub(' ', pruned).strip()
     pruned = SPACE_BEFORE_PUNCT_REGEX.sub(r'\1', pruned)
     return pruned
 
@@ -618,9 +611,18 @@ def clean_and_compact_reply(reply: str, recent_user_messages: list[str] | None =
     reply = SYSTEM_NOTE_STRIP_REGEX.sub('', reply)
     reply = LEARNED_NOTE_STRIP_REGEX.sub('', reply)
 
+    reply = EMPTY_CODEBLOCK_REGEX.sub('', reply).strip()
+
+    # Preserve fenced code blocks untouched across bracket-emote conversion, line stripping, and emote pruning
+    preserved_codeblocks = []
+    def _stash_codeblock(m):
+        idx = len(preserved_codeblocks)
+        preserved_codeblocks.append(m.group(0))
+        return f"\n__CODEBLOCK_PLACEHOLDER_{idx}__\n"
+
+    reply = FENCED_CODEBLOCK_SPLIT_REGEX.sub(_stash_codeblock, reply)
     reply = convert_bracket_emotes_to_asterisks(reply)
 
-    reply = EMPTY_CODEBLOCK_REGEX.sub('', reply).strip()
     reply = EMPTY_BLOCKQUOTE_REGEX.sub('', reply).strip()
     reply = STRAY_MARKDOWN_LINE_REGEX.sub('', reply).strip()
     reply = TRAILING_ASTERISKS_REGEX.sub('', reply).strip()
@@ -637,7 +639,9 @@ def clean_and_compact_reply(reply: str, recent_user_messages: list[str] | None =
     if not cleaned_lines:
         return ""
 
-    has_structured_list = any(STRUCTURED_LIST_LINE_REGEX.match(line) for line in cleaned_lines)
+    has_structured_list = bool(preserved_codeblocks) or any(
+        STRUCTURED_LIST_LINE_REGEX.match(line) for line in cleaned_lines
+    )
 
     # 4. Prevent "two-turn self-contradiction" (e.g. Line 1 apologizes and pivots topic,
     # and Line 2 starts with a brand-new `*emote*` repeating the old joke as a second turn)
@@ -655,6 +659,8 @@ def clean_and_compact_reply(reply: str, recent_user_messages: list[str] | None =
 
     combined = _strip_outer_novel_quotes(combined)
     combined = _prune_excessive_inline_emotes(combined, max_emotes=2)
+    for idx, cb in enumerate(preserved_codeblocks):
+        combined = combined.replace(f"__CODEBLOCK_PLACEHOLDER_{idx}__", cb)
     if recent_user_messages:
         combined = strip_verbatim_user_echo(combined, recent_user_messages)
     return combined
@@ -778,7 +784,7 @@ _DATE_OR_VERSION_SKIP_REGEX = re.compile(
     r'^\d{1,4}[\-/]\d{1,2}[\-/]\d{1,4}$|^\d+\.\d+\.\d+$'
 )
 _UNIT_CONV_REGEX = re.compile(
-    r'\b(\-?\d+(?:\.\d+)?)\s*(?:degrees?\s*)?(°?[fc]|fahrenheit|celsius|miles?|mi|kilometers?|km|lbs?|pounds?|kg|kilograms?)\b'
+    r'(?<![a-zA-Z0-9.])(\-?\d+(?:\.\d+)?)\s*(?:degrees?\s*)?(°?[fc]|fahrenheit|celsius|miles?|mi|kilometers?|km|lbs?|pounds?|kg|kilograms?)\b'
     r'(?:\s+(?:in|to|into|as)\s+(°?[fc]|fahrenheit|celsius|miles?|mi|kilometers?|km|lbs?|pounds?|kg|kilograms?))?',
     re.IGNORECASE
 )
